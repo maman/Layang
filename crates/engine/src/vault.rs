@@ -1,18 +1,10 @@
-//! Refresh tokens in the platform's credential store: the Secret Service on Linux (`KWallet`
-//! on Plasma, through D-Bus), the login keychain on macOS, and Credential Manager on Windows.
-//! One entry per account, keyed by Google's stable `sub`; nothing touches our own files.
+//! Refresh tokens in the platform's credential store. On Linux, oo7: inside a Flatpak it keeps
+//! an encrypted keyring file whose key comes from the Secret portal (`KWallet`'s `ksecretd` on
+//! Plasma), and outside a sandbox it talks to the Secret Service over D-Bus. On macOS the login
+//! keychain and on Windows Credential Manager, through keyring-core. One entry per account,
+//! keyed by Google's stable `sub`.
 
 use std::fmt;
-use std::sync::Arc;
-
-use keyring_core::{CredentialStore, Entry};
-
-#[cfg(target_os = "macos")]
-use apple_native_keyring_store::keychain::Store;
-#[cfg(target_os = "windows")]
-use windows_native_keyring_store::Store;
-#[cfg(target_os = "linux")]
-use zbus_secret_service_keyring_store::Store;
 
 /// The service name every entry is stored under.
 const SERVICE: &str = "io.github.maman.Layang";
@@ -36,9 +28,19 @@ impl fmt::Display for VaultError {
 
 impl std::error::Error for VaultError {}
 
+fn store_error(e: impl fmt::Display) -> VaultError {
+    VaultError::Store(e.to_string())
+}
+
 /// The platform credential store, opened once.
 pub struct Vault {
-    store: Arc<CredentialStore>,
+    #[cfg(target_os = "linux")]
+    keyring: oo7::Keyring,
+    /// oo7 is async; the vault blocks on its own runtime, used only for keyring calls.
+    #[cfg(target_os = "linux")]
+    rt: tokio::runtime::Runtime,
+    #[cfg(not(target_os = "linux"))]
+    store: std::sync::Arc<keyring_core::CredentialStore>,
 }
 
 impl fmt::Debug for Vault {
@@ -47,19 +49,74 @@ impl fmt::Debug for Vault {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Vault {
     pub fn open() -> Result<Vault, VaultError> {
-        let store = Store::new().map_err(|e| VaultError::Unavailable(e.to_string()))?;
-        Ok(Vault { store })
+        let unavailable = |e: &dyn fmt::Display| VaultError::Unavailable(e.to_string());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| unavailable(&e))?;
+        let keyring = rt
+            .block_on(async {
+                let keyring = oo7::Keyring::new().await?;
+                keyring.unlock().await?;
+                Ok::<_, oo7::Error>(keyring)
+            })
+            .map_err(|e| unavailable(&e))?;
+        Ok(Vault { keyring, rt })
     }
 
-    fn entry(&self, sub: &str) -> Result<Entry, VaultError> {
-        self.store.build(SERVICE, sub, None).map_err(|e| VaultError::Store(e.to_string()))
+    /// The same attributes keyring-core's Secret Service store wrote, so earlier entries match.
+    fn attributes(sub: &str) -> [(&'static str, &str); 2] {
+        [("service", SERVICE), ("username", sub)]
     }
 
     /// Stores or replaces an account's refresh token.
     pub fn save(&self, sub: &str, refresh_token: &str) -> Result<(), VaultError> {
-        self.entry(sub)?.set_password(refresh_token).map_err(|e| VaultError::Store(e.to_string()))
+        let label = format!("Layang refresh token for {sub}");
+        self.rt
+            .block_on(self.keyring.create_item(&label, &Self::attributes(sub), refresh_token, true))
+            .map_err(store_error)
+    }
+
+    /// An account's refresh token, or `None` if it has none stored.
+    pub fn load(&self, sub: &str) -> Result<Option<String>, VaultError> {
+        self.rt.block_on(async {
+            let Some(item) =
+                self.keyring.search_items(&Self::attributes(sub)).await.map_err(store_error)?.into_iter().next()
+            else {
+                return Ok(None);
+            };
+            item.unlock().await.map_err(store_error)?;
+            let secret = item.secret().await.map_err(store_error)?;
+            let token = secret.as_str().ok_or_else(|| VaultError::Store("token is not text".into()))?;
+            Ok(Some(token.to_owned()))
+        })
+    }
+
+    /// Removes an account's token, as Remove Account does.
+    pub fn delete(&self, sub: &str) -> Result<(), VaultError> {
+        self.rt.block_on(self.keyring.delete(&Self::attributes(sub))).map_err(store_error)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Vault {
+    pub fn open() -> Result<Vault, VaultError> {
+        #[cfg(target_os = "macos")]
+        use apple_native_keyring_store::keychain::Store;
+        #[cfg(target_os = "windows")]
+        use windows_native_keyring_store::Store;
+
+        let store = Store::new().map_err(|e| VaultError::Unavailable(e.to_string()))?;
+        Ok(Vault { store })
+    }
+
+    fn entry(&self, sub: &str) -> Result<keyring_core::Entry, VaultError> {
+        self.store.build(SERVICE, sub, None).map_err(store_error)
+    }
+
+    /// Stores or replaces an account's refresh token.
+    pub fn save(&self, sub: &str, refresh_token: &str) -> Result<(), VaultError> {
+        self.entry(sub)?.set_password(refresh_token).map_err(store_error)
     }
 
     /// An account's refresh token, or `None` if it has none stored.
@@ -67,7 +124,7 @@ impl Vault {
         match self.entry(sub)?.get_password() {
             Ok(token) => Ok(Some(token)),
             Err(keyring_core::Error::NoEntry) => Ok(None),
-            Err(e) => Err(VaultError::Store(e.to_string())),
+            Err(e) => Err(store_error(e)),
         }
     }
 
@@ -75,7 +132,7 @@ impl Vault {
     pub fn delete(&self, sub: &str) -> Result<(), VaultError> {
         match self.entry(sub)?.delete_credential() {
             Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
-            Err(e) => Err(VaultError::Store(e.to_string())),
+            Err(e) => Err(store_error(e)),
         }
     }
 }
