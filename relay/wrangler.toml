@@ -1,0 +1,14 @@
+name = "layang-relay"
+main = "worker.js"
+compatibility_date = "2026-04-01"
+
+[observability]
+enabled = false
+
+[vars]
+PUSH_ORIGINS = "https://unifiedpush.kde.org"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "layang-relay"
+database_id = "00000000-0000-0000-0000-000000000000"

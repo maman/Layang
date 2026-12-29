@@ -25,6 +25,9 @@ use layang::engine_heap::{self, EngineAlloc, live_bytes, peak_bytes, reset_peak}
 use zeroize::Zeroizing;
 
 #[cfg(target_os = "linux")]
+#[path = "gmail/push.rs"]
+mod push;
+#[cfg(target_os = "linux")]
 #[path = "gmail/watch.rs"]
 mod watch;
 
@@ -42,6 +45,8 @@ fn main() -> ExitCode {
         Some("signin") => signin(),
         #[cfg(target_os = "linux")]
         Some("watch") => watch::run(),
+        #[cfg(target_os = "linux")]
+        Some("unregister-push") => Session::open().and_then(push::unregister),
         Some("sync") => Session::open().and_then(|mut s| s.sync(u32::try_from(num(1, 50)).unwrap_or(50))),
         Some("resync") => Session::open().and_then(|mut s| s.resync()),
         Some("backfill") => Session::open().and_then(|mut s| s.backfill(num(1, 3))),
@@ -50,7 +55,7 @@ fn main() -> ExitCode {
         }
         Some("search") if args.len() > 1 => Session::open().and_then(|mut s| s.search(&args[1..].join(" "))),
         Some("star-test") => Session::open().and_then(|mut s| s.star_test()),
-        _ => Err("usage: gmail check | signin | sync [THREADS] | watch (Linux) | resync | backfill [STEPS] | bodies [N] [LABEL] | \
+        _ => Err("usage: gmail check | signin | sync [THREADS] | watch | unregister-push (Linux) | resync | backfill [STEPS] | bodies [N] [LABEL] | \
                   search QUERY | star-test"
             .to_owned()),
     };
@@ -214,7 +219,7 @@ struct Session {
     store: Store,
     events: Receiver<StoreEvent>,
     reader: Reader,
-    new_mail: bool,
+    new_mail: Option<i64>,
 }
 
 impl Session {
@@ -238,7 +243,7 @@ impl Session {
             priority: Priority::Incremental,
             calls: 0,
         };
-        Ok(Session { gmail, store, events, reader, new_mail: false })
+        Ok(Session { gmail, store, events, reader, new_mail: None })
     }
 
     fn sync(&mut self, threads: u32) -> Result<(), String> {
@@ -259,11 +264,22 @@ impl Session {
         };
         let t = Instant::now();
         let mut apply_history = |batch: engine::model::SyncBatch| {
-            let incoming = batch.changes.iter().any(|change| {
-                matches!(change, HistoryChange::Added(m) if m.labels.contains(INBOX) && m.labels.contains(UNREAD) && !m.labels.contains("SENT"))
-            });
+            let incoming = batch
+                .changes
+                .iter()
+                .filter_map(|change| match change {
+                    HistoryChange::Added(m)
+                        if m.labels.contains(INBOX) && m.labels.contains(UNREAD) && !m.labels.contains("SENT") =>
+                    {
+                        Some(m.internal_ts)
+                    }
+                    _ => None,
+                })
+                .min();
             store.apply_sync(batch)?;
-            self.new_mail |= incoming;
+            if let Some(ts) = incoming {
+                self.new_mail = Some(self.new_mail.map_or(ts, |old| old.min(ts)));
+            }
             Ok(())
         };
         match sync::incremental(ACCOUNT, cursor, &mut |r| self.gmail.fetch(r), &mut apply_history) {

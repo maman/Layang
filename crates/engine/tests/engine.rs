@@ -166,7 +166,9 @@ impl MockGmail {
                 }
                 if found { Ok(json!({ "id": id }).to_string()) } else { Err(ApiError::NotFound) }
             }
-            Request::MessageFull { .. } | Request::AttachmentGet { .. } => Err(ApiError::Permanent(400)),
+            Request::MessageFull { .. } | Request::AttachmentGet { .. } | Request::Watch { .. } => {
+                Err(ApiError::Permanent(400))
+            }
         }
     }
 }

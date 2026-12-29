@@ -76,7 +76,12 @@ impl Http {
 
     /// POST of a JSON body with a bearer token.
     pub fn post_json(&self, url: &str, bearer: &str, json: String) -> Result<Response, ApiError> {
-        self.send(Method::POST, url, Some(bearer), Some(("application/json", json.into())))
+        let body = Bytes::from_owner(Zeroizing::new(json));
+        self.send(Method::POST, url, Some(bearer), Some(("application/json", body)))
+    }
+
+    pub fn delete_json(&self, url: &str, bearer: &str, json: String) -> Result<Response, ApiError> {
+        self.send(Method::DELETE, url, Some(bearer), Some(("application/json", json.into())))
     }
 
     fn send(

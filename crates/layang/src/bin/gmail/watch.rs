@@ -1,4 +1,5 @@
 //! Linux desktop adapter. Keep D-Bus responsive while the account worker blocks on HTTPS or the vault.
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -7,16 +8,19 @@ use ashpd::desktop::notification::{Notification, NotificationProxy};
 use ashpd::zbus::{Connection, Proxy};
 use futures_util::StreamExt;
 
-use super::{AccountAccess, Session, engine_heap, err};
+use super::{AccountAccess, Session, engine_heap, err, push::Channel};
 use engine::oauth::DesktopEvent;
 
 pub(super) fn run() -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
+    // A failed desktop monitor must disconnect the worker even before push starts.
+    let tx = Arc::new(tx);
+    let push_events = Arc::downgrade(&tx);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(err)?;
     let handle = runtime.handle().clone();
     std::thread::spawn(move || {
         engine_heap::tag_thread();
-        if let Err(error) = runtime.block_on(monitor(tx.clone())) {
+        if let Err(error) = runtime.block_on(monitor((*tx).clone())) {
             eprintln!("desktop monitor: {error}");
         }
     });
@@ -24,22 +28,33 @@ pub(super) fn run() -> Result<(), String> {
     let access = AccountAccess::watch(rx).map_err(err)?;
     let mut session = Session::open()?;
     session.gmail.access = access;
+    let sender = (*push_events.upgrade().ok_or("desktop monitor stopped")?).clone();
+    let mut push = Channel::start(&session, &handle, sender).unwrap_or_else(|error| {
+        eprintln!("push: {error}; polling");
+        None
+    });
     loop {
-        if let Err(error) = session.sync(50) {
+        let woke = push.as_mut().is_some_and(|channel| channel.update(&mut session.gmail));
+        let sync = session.sync(50);
+        if let Err(error) = &sync {
             eprintln!("sync: {error}");
         }
         let access = &mut session.gmail.access;
         if access.update_desktop().map_err(err)? {
             continue;
         }
-        if !access.paused() && std::mem::take(&mut session.new_mail) {
+        let interval = match &mut push {
+            Some(channel) if sync.is_ok() => channel.interval(woke, session.new_mail),
+            _ => Duration::from_mins(1),
+        };
+        if !access.paused() && session.new_mail.take().is_some() {
             handle.spawn(async {
                 if let Err(error) = notify().await {
                     eprintln!("notification: {error}");
                 }
             });
         }
-        access.wait(Duration::from_mins(1)).map_err(err)?;
+        access.wait(interval).map_err(err)?;
     }
 }
 

@@ -16,7 +16,10 @@ zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd.workspace = true
+base64.workspace = true
+ece.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 
 # The workspace lints, except that unsafe is denied rather than forbidden so the

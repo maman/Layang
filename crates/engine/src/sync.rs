@@ -99,6 +99,9 @@ impl Filter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     Profile,
+    Watch {
+        topic: String,
+    },
     LabelsList,
     ThreadsList {
         filter: Filter,
@@ -155,6 +158,7 @@ impl Request {
             Request::MessageGet { .. } | Request::AttachmentGet { .. } => 20,
             Request::ThreadGet { .. } => 40,
             Request::MessageFull { .. } => 60,
+            Request::Watch { .. } => 100,
         }
     }
 
@@ -163,6 +167,7 @@ impl Request {
     pub fn path(&self) -> String {
         match self {
             Request::Profile => "profile?fields=historyId".to_owned(),
+            Request::Watch { .. } => "watch?fields=expiration".to_owned(),
             Request::LabelsList => "labels?fields=labels(id)".to_owned(),
             Request::ThreadsList { filter, max, page_token } => format!(
                 "threads?{}&maxResults={max}&fields=threads(id),nextPageToken{}",
@@ -191,6 +196,12 @@ impl Request {
     #[must_use]
     pub fn body(&self) -> Option<String> {
         match self {
+            Request::Watch { topic } => Some(
+                serde_json::json!({
+                    "topicName": topic, "labelIds": ["INBOX"], "labelFilterBehavior": "include"
+                })
+                .to_string(),
+            ),
             Request::ThreadModify { change, .. } => {
                 Some(serde_json::json!({ "addLabelIds": change.add, "removeLabelIds": change.remove }).to_string())
             }

@@ -112,6 +112,7 @@ pub enum DesktopEvent {
     Suspend,
     Resume,
     Retry,
+    Push,
 }
 
 #[derive(Debug, Default)]
@@ -120,6 +121,7 @@ pub struct AccountAccess {
     events: Option<Receiver<DesktopEvent>>,
     locked: bool,
     sleeping: bool,
+    wake_pending: bool,
     blocked: Option<ApiError>,
 }
 
@@ -135,6 +137,9 @@ impl AccountAccess {
     pub fn wait(&mut self, interval: Duration) -> Result<(), ApiError> {
         let deadline = Instant::now() + interval;
         loop {
+            if !self.paused() && std::mem::take(&mut self.wake_pending) {
+                return Ok(());
+            }
             let events = self.events.as_ref().ok_or(ApiError::DesktopInactive)?;
             let event = if self.paused() {
                 events.recv().map_err(|_| ApiError::DesktopInactive)?
@@ -174,6 +179,7 @@ impl AccountAccess {
     pub fn desktop(&mut self, event: DesktopEvent) -> bool {
         let was_paused = self.paused();
         match event {
+            DesktopEvent::Push => self.wake_pending = !was_paused,
             DesktopEvent::Locked => self.locked = true,
             DesktopEvent::Suspend => self.sleeping = true,
             DesktopEvent::Resume => self.sleeping = false,
@@ -190,6 +196,7 @@ impl AccountAccess {
         }
         if self.locked || self.sleeping {
             self.token = None;
+            self.wake_pending = false;
         }
         was_paused && !self.paused()
     }
@@ -199,42 +206,49 @@ impl AccountAccess {
         self.locked || self.sleeping || self.blocked.is_some()
     }
 
+    fn ready(&mut self) -> Result<(), ApiError> {
+        self.update_desktop()?;
+        if self.locked || self.sleeping {
+            return Err(ApiError::DesktopInactive);
+        }
+        self.blocked.map_or(Ok(()), Err)
+    }
+
+    fn exchange<T>(&mut self, renew: impl FnOnce() -> Result<T, ApiError>) -> Result<T, ApiError> {
+        self.ready()?;
+        let result = renew().inspect_err(|&error| {
+            if matches!(error, ApiError::KeyringUnavailable | ApiError::PortalMissing | ApiError::Auth) {
+                self.blocked = Some(error);
+            }
+        })?;
+        self.ready()?;
+        Ok(result)
+    }
+
+    /// Return the identity proof to the relay caller. Keep Gmail access local.
+    pub fn identity(&mut self, http: &Http, client: &OAuthClient, sub: &str) -> Result<Zeroizing<String>, ApiError> {
+        let tokens = self.exchange(|| renew_tokens(http, client, sub))?;
+        self.token = Some(AccessToken { token: tokens.access_token, expires_at: expiry(tokens.expires_in) });
+        tokens.id_token.ok_or(ApiError::Transient)
+    }
+
     /// Polls and pushes may renew while unlocked. A cancelled unlock must not prompt on every tick.
     pub fn request(
         &mut self,
         renew: impl FnOnce() -> Result<AccessToken, ApiError>,
         mut send: impl FnMut(&str) -> Result<String, ApiError>,
     ) -> Result<String, ApiError> {
-        self.update_desktop()?;
-        if self.locked || self.sleeping {
-            return Err(ApiError::DesktopInactive);
-        }
-        if let Some(reason) = self.blocked {
-            return Err(reason);
-        }
+        self.ready()?;
         if let Some(access) = &self.token
             && access.expires_at.saturating_duration_since(Instant::now()) > Duration::from_mins(5)
         {
             match send(&access.token) {
-                Err(ApiError::Auth) => {
-                    self.update_desktop()?;
-                    if self.paused() {
-                        return Err(ApiError::DesktopInactive);
-                    }
-                }
+                Err(ApiError::Auth) => (),
                 result => return result,
             }
         }
         self.token = None;
-        let access = renew().inspect_err(|&error| {
-            if matches!(error, ApiError::KeyringUnavailable | ApiError::PortalMissing | ApiError::Auth) {
-                self.blocked = Some(error);
-            }
-        })?;
-        self.update_desktop()?;
-        if self.paused() {
-            return Err(ApiError::DesktopInactive);
-        }
+        let access = self.exchange(renew)?;
         if access.expires_at <= Instant::now() {
             return Err(ApiError::Transient);
         }
@@ -250,6 +264,11 @@ impl AccountAccess {
 
 /// Drop the platform keyring before sending anything over the network.
 pub fn renew_access(http: &Http, client: &OAuthClient, sub: &str) -> Result<AccessToken, ApiError> {
+    let tokens = renew_tokens(http, client, sub)?;
+    Ok(AccessToken { token: tokens.access_token, expires_at: expiry(tokens.expires_in) })
+}
+
+fn renew_tokens(http: &Http, client: &OAuthClient, sub: &str) -> Result<TokenResponse, ApiError> {
     let token = Vault::open()
         .and_then(|vault| vault.load(sub))
         .map_err(|e| match e {
@@ -257,7 +276,7 @@ pub fn renew_access(http: &Http, client: &OAuthClient, sub: &str) -> Result<Acce
             VaultError::Unavailable(_) | VaultError::Store(_) => ApiError::KeyringUnavailable,
         })?
         .ok_or(ApiError::Auth)?;
-    refresh(http, client, &token).map_err(|e| match e {
+    refresh_tokens(http, client, &token).map_err(|e| match e {
         OAuthError::Api(error) => error,
         OAuthError::Rejected(reason) if reason == "invalid_grant" => ApiError::Auth,
         _ => ApiError::Transient,
@@ -371,14 +390,18 @@ impl Authorization {
 
 /// Exchanges a refresh token for a new access token (one-shot).
 pub fn refresh(http: &Http, client: &OAuthClient, refresh_token: &str) -> Result<AccessToken, OAuthError> {
+    let tokens = refresh_tokens(http, client, refresh_token)?;
+    Ok(AccessToken { token: tokens.access_token, expires_at: expiry(tokens.expires_in) })
+}
+
+fn refresh_tokens(http: &Http, client: &OAuthClient, refresh_token: &str) -> Result<TokenResponse, OAuthError> {
     let form = token_form(&[
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
         ("client_id", &client.id),
         ("client_secret", &client.secret),
     ]);
-    let tokens = token_call(http, form)?;
-    Ok(AccessToken { token: tokens.access_token, expires_at: expiry(tokens.expires_in) })
+    token_call(http, form)
 }
 
 fn expiry(expires_in: u64) -> Instant {
@@ -529,6 +552,22 @@ mod tests {
     }
 
     #[test]
+    fn push_during_a_request_wakes_the_next_wait_but_never_bypasses_lock() {
+        use DesktopEvent::{Locked, Push, Unlocked};
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Unlocked).unwrap();
+        let mut account = AccountAccess::watch(rx).unwrap();
+        tx.send(Push).unwrap();
+        account.update_desktop().unwrap();
+        tx.send(Locked).unwrap();
+        tx.send(Push).unwrap();
+        drop(tx);
+        // A pending wake returns before the receiver disconnects. The locked wake cannot.
+        assert_eq!(account.wait(Duration::from_secs(1)), Ok(()));
+        assert_eq!(account.wait(Duration::from_secs(1)), Err(ApiError::DesktopInactive));
+    }
+
+    #[test]
     fn lock_during_renewal_discards_the_result_before_sending() {
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(DesktopEvent::Unlocked).unwrap();
@@ -573,6 +612,7 @@ mod tests {
         let send = |_: &str| Ok(String::new());
         for error in [ApiError::PortalMissing, ApiError::KeyringUnavailable] {
             assert_eq!(account.request(|| Err(error), send), Err(error));
+            assert!(!account.desktop(DesktopEvent::Push));
             assert!(!account.desktop(Unlocked));
             assert_eq!(account.request(|| Err(ApiError::Transient), send), Err(error));
             if error == ApiError::PortalMissing {
