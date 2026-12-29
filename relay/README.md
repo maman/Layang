@@ -29,7 +29,7 @@ These checks need no cloud credentials or real subscriptions. `worker.test.js`
 uses generated signing and receiver keys, intercepts JWKS and push requests,
 and runs the actual schema and queries against in-memory SQLite. Its `decrypt`
 helper verifies the RFC 8291 body independently with Node crypto. For local
-Wrangler development, put the six settings below in an ignored `.dev.vars`,
+Wrangler development, put the seven settings below in an ignored `.dev.vars`,
 then run `npx wrangler d1 execute layang-relay --local --file=schema.sql`
 and `npx wrangler dev`. Unlike tests, dev uses real Google keys and push URLs.
 
@@ -54,15 +54,24 @@ These steps change cloud resources. Run them yourself only when ready.
    | `PUBSUB_AUDIENCE` | Exact OIDC audience, e.g. `https://relay.example.org/pubsub` |
    | `LOOKUP_KEY` | 32 random bytes as unpadded base64url for HMAC |
    | `STORAGE_KEY` | Independent 32 random bytes as unpadded base64url for encryption |
+   | `VAPID_KEYS` | Dedicated P-256 pair as JSON: `publicKey` (65-byte uncompressed point) and `privateKey` (32-byte scalar), both unpadded base64url |
 
-   Generate each key separately with a secure random generator. Keep them
+   Generate the VAPID pair once and pipe it directly into the Worker secret:
+
+   ```sh
+   node -e 'const {x,y,d}=require("node:crypto").generateKeyPairSync("ec",{namedCurve:"prime256v1"}).privateKey.export({format:"jwk"}); process.stdout.write(JSON.stringify({publicKey:Buffer.concat([Buffer.of(4),Buffer.from(x,"base64url"),Buffer.from(y,"base64url")]).toString("base64url"),privateKey:d}))' | npx wrangler secret put VAPID_KEYS
+   ```
+
+   Generate the lookup and storage keys separately. Keep them
    outside D1 and source control. For example, pipe the output of
    `node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('base64url'))"`
    directly to `npx wrangler secret put NAME` for each key.
 
    `PUSH_ORIGINS` in `wrangler.toml` is a comma-separated list of exact
    HTTPS origins, without trailing slashes. Keep the KDE default unless you
-   trust another distributor that accepts Web Push without VAPID. Run
+   trust another distributor. The relay signs each push for the endpoint origin
+   and supplies its public key in the RFC 8292 Authorization header. The KDE
+   connector uses unrestricted subscriptions. Run
    `npx wrangler deploy` to publish the configured Worker.
 3. In the Google project used for Gmail `users.watch`, enable Gmail and
    Pub/Sub, create a topic and grant `gmail-api-push@system.gserviceaccount.com`
@@ -139,9 +148,10 @@ Email matching trims whitespace and lowercases; aliases are not rewritten.
   the Worker sends one binary POST (`Content-Encoding: aes128gcm`,
   `Content-Type: application/octet-stream`, `TTL: 300`) containing encrypted
   `{"v":1,"r":["<reg_id>"]}`. Opted-in wakes add `timing` with `published`,
-  `received` and `prepared` in Unix milliseconds. No redirects, VAPID, history
+  `received` and `prepared` in Unix milliseconds. No redirects, history
   ID or email in the push.
 
+Authenticated malformed notices return 204 without logging or sending a wake.
 Valid notices return 204 even if delivery fails. A 404/410 removes the stale
 registration. A 429 suppresses future sends until `Retry-After` (seconds or HTTP
 date; 60 seconds if missing or invalid). There is no queued replay or merge

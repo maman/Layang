@@ -1,4 +1,4 @@
-import { encryptNotification } from '@block65/webcrypto-web-push';
+import { encryptNotification, vapidHeaders } from '@block65/webcrypto-web-push';
 import { base64url, createRemoteJWKSet, jwtVerify } from 'jose';
 
 const google = createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs'));
@@ -110,10 +110,14 @@ async function send(env, key, { account, reg_id, endpoint_tag, sealed, expires_a
   const wake = { v: 1, r: [reg_id] };
   if (timing) wake.timing = { published, received, prepared: Date.now() };
   const plaintext = utf8.encode(JSON.stringify(wake));
-  const body = await encryptNotification({ endpoint, keys: { p256dh, auth } }, plaintext, { pad: false });
+  const subscription = { endpoint, keys: { p256dh, auth } };
+  const { headers } = await vapidHeaders(subscription, {
+    ...JSON.parse(env.VAPID_KEYS), subject: 'https://github.com/maman/Layang/issues',
+  });
+  const body = await encryptNotification(subscription, plaintext, { pad: false });
   const response = await fetch(url, {
     method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(5000),
-    headers: { 'Content-Type': 'application/octet-stream', 'Content-Encoding': 'aes128gcm', TTL: '300' },
+    headers: { ...headers, 'Content-Type': 'application/octet-stream', 'Content-Encoding': 'aes128gcm', TTL: '300' },
     body,
   });
   await response.body?.cancel();
@@ -136,9 +140,9 @@ async function notice(request, env, received) {
     const encoded = message.data.replace(/\+/g, '-').replace(/\//g, '_');
     const data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(base64url.decode(encoded)));
     email = normalize(data.emailAddress);
-    if (!email || !['string', 'number'].includes(typeof data.historyId) || !/^\d+$/.test(data.historyId)) return 400;
+    if (!email || !['string', 'number'].includes(typeof data.historyId) || !/^\d+$/.test(data.historyId)) return 204;
   } catch {
-    return 400;
+    return 204;
   }
   if (!allowed(email, env)) return 204;
   const { account, key } = await storage(env, email);

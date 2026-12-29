@@ -3,7 +3,7 @@ import { createDecipheriv, createECDH, hkdfSync, randomBytes } from 'node:crypto
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { exportJWK, generateKeyPair, jwtVerify, SignJWT } from 'jose';
 import worker from './worker.js';
 
 const { publicKey, privateKey } = await generateKeyPair('RS256');
@@ -14,6 +14,9 @@ const desktop = 'desktop.apps.googleusercontent.com';
 const audience = 'https://relay.example.org/pubsub';
 const service = 'push@test.iam.gserviceaccount.com';
 const origin = 'https://unifiedpush.kde.org';
+const vapid = await generateKeyPair('ES256', { extractable: true });
+const publicPoint = Buffer.from(await crypto.subtle.exportKey('raw', vapid.publicKey));
+const { d } = await exportJWK(vapid.privateKey);
 const receiver = createECDH('prime256v1');
 const registration = {
   reg_id: randomBytes(16).toString('base64url'),
@@ -36,6 +39,9 @@ function setup(t, respond = () => new Response(null, { status: 201 })) {
   t.after(() => db.close());
   db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
   const env = {
+    VAPID_KEYS: JSON.stringify({
+      publicKey: publicPoint.toString('base64url'), privateKey: d,
+    }),
     LOOKUP_KEY: randomBytes(32).toString('base64url'),
     STORAGE_KEY: randomBytes(32).toString('base64url'),
     ALLOWED_EMAILS: `${alice}, ${bob}`, DESKTOP_CLIENT_ID: desktop,
@@ -98,7 +104,18 @@ test('both routes authenticate Google claims and restrict identities', async t =
   assert.equal(await notify(alice, user), 401);
   assert.equal(await notify(alice, await sign({ aud: audience })), 403);
   assert.equal(await notify(alice, await sign({ email: service })), 401);
-  assert.equal(await call('pubsub', publisher, { message: { data: '!!' } }), 400);
+  const invalid = Buffer.from(JSON.stringify({ emailAddress: alice, historyId: 'bad' })).toString('base64');
+  for (const data of ['!!', invalid]) {
+    assert.equal(await call('pubsub', publisher, { message: { data } }), 204);
+  }
+  assert.equal(pushes.length, 0);
+});
+
+test('a missing VAPID key cannot downgrade a wake to unsigned delivery', async t => {
+  const { call, env, notify, pushes } = setup(t);
+  assert.equal(await call('register', user, registration), 204);
+  delete env.VAPID_KEYS;
+  await notify();
   assert.equal(pushes.length, 0);
 });
 
@@ -127,7 +144,13 @@ test('upsert, routing, encrypted payload and deletion are scoped by verified ema
   assert.equal(push.url, endpoint);
   assert.equal(push.method, 'POST');
   assert.equal(push.redirect, 'manual');
-  assert.deepEqual(push.headers, { 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', TTL: '300' });
+  const { authorization, ...headers } = push.headers;
+  assert.deepEqual(headers, { 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', TTL: '300' });
+  const [, token, point] = /^vapid t=([^,]+), k=([\w-]+)$/.exec(authorization);
+  assert.equal(point, publicPoint.toString('base64url'));
+  const { payload } = await jwtVerify(token, vapid.publicKey, { audience: origin, algorithms: ['ES256'] });
+  assert.equal(payload.sub, 'https://github.com/maman/Layang/issues');
+  assert.ok(payload.exp <= Math.floor(Date.now() / 1000) + 86400);
   assert.deepEqual(decrypt(push.body), { v: 1, r: [reg_id] });
   assert.equal(await call('register', user, { reg_id }, 'DELETE'), 204);
   assert.equal(await notify(), 204);
