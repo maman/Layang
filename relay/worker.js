@@ -29,6 +29,22 @@ function checkBytes(value, size) {
   return bytes;
 }
 
+async function storage(env, email) {
+  const lookup = checkBytes(env.LOOKUP_KEY, 32);
+  const encryption = checkBytes(env.STORAGE_KEY, 32);
+  if (env.LOOKUP_KEY === env.STORAGE_KEY) throw new Error('Independent storage keys required');
+  const hmac = await crypto.subtle.importKey('raw', lookup, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const tag = async value => base64url.encode(new Uint8Array(await crypto.subtle.sign('HMAC', hmac, utf8.encode(value))));
+  const account = await tag(`account:${email}`);
+  const key = await crypto.subtle.importKey('raw', encryption, 'AES-GCM', false, ['encrypt', 'decrypt']);
+  return { account, key, tag };
+}
+
+function parameters(iv, account, regId, endpointTag, expiresAt) {
+  const additionalData = utf8.encode(JSON.stringify([account, regId, endpointTag, expiresAt]));
+  return { name: 'AES-GCM', iv, additionalData };
+}
+
 function checkEndpoint(endpoint, env) {
   if (typeof endpoint !== 'string' || utf8.encode(endpoint).length > 1000) throw new Error();
   const url = new URL(endpoint);
@@ -57,15 +73,23 @@ async function register(request, env, email) {
   } catch {
     return 400;
   }
+  const { account, key, tag } = await storage(env, email);
   if (remove) {
-    await env.DB.prepare('DELETE FROM registrations WHERE email = ? AND reg_id = ?')
-      .bind(email, regId).run();
+    await env.DB.prepare('DELETE FROM registrations WHERE account = ? AND reg_id = ?')
+      .bind(account, regId).run();
   } else {
-    await env.DB.prepare(`INSERT INTO registrations (email, reg_id, endpoint, p256dh, auth)
-      VALUES (?, ?, ?, ?, ?) ON CONFLICT(email, reg_id) DO UPDATE SET
-      endpoint = excluded.endpoint, p256dh = excluded.p256dh, auth = excluded.auth,
-      retry_at = CASE WHEN endpoint = excluded.endpoint THEN retry_at ELSE 0 END`)
-      .bind(email, regId, endpoint, p256dh, auth).run();
+    // A fresh nonce changes the ciphertext on each renewal. Keep backoff for the same endpoint.
+    const endpointTag = await tag(`endpoint:${account}:${regId}:${endpoint}`);
+    const expiresAt = Date.now() + 14 * 86400000;
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ciphertext = await crypto.subtle.encrypt(parameters(iv, account, regId, endpointTag, expiresAt),
+      key, utf8.encode(JSON.stringify({ endpoint, p256dh, auth })));
+    const sealed = `${base64url.encode(iv)}.${base64url.encode(new Uint8Array(ciphertext))}`;
+    await env.DB.prepare(`INSERT INTO registrations (account, reg_id, endpoint_tag, sealed, expires_at)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT(account, reg_id) DO UPDATE SET
+      endpoint_tag = excluded.endpoint_tag, sealed = excluded.sealed, expires_at = excluded.expires_at,
+      retry_at = CASE WHEN endpoint_tag = excluded.endpoint_tag THEN retry_at ELSE 0 END`)
+      .bind(account, regId, endpointTag, sealed, expiresAt).run();
   }
   return 204;
 }
@@ -76,7 +100,11 @@ function retryAt(value) {
   return Number.isSafeInteger(time) ? time : now + 60000;
 }
 
-async function send(env, { email, reg_id, endpoint, p256dh, auth }) {
+async function send(env, key, { account, reg_id, endpoint_tag, sealed, expires_at }) {
+  const [nonce, ciphertext] = sealed.split('.');
+  const params = parameters(checkBytes(nonce, 12), account, reg_id, endpoint_tag, expires_at);
+  const clear = await crypto.subtle.decrypt(params, key, base64url.decode(ciphertext));
+  const { endpoint, p256dh, auth } = JSON.parse(new TextDecoder().decode(clear));
   const url = checkEndpoint(endpoint, env);
   const plaintext = utf8.encode(JSON.stringify({ v: 1, r: [reg_id] }));
   const body = await encryptNotification({ endpoint, keys: { p256dh, auth } }, plaintext, { pad: false });
@@ -87,13 +115,13 @@ async function send(env, { email, reg_id, endpoint, p256dh, auth }) {
   });
   await response.body?.cancel();
   // An in-flight response for an old endpoint must not invalidate its replacement.
-  const match = 'WHERE email = ? AND reg_id = ? AND endpoint = ?';
+  const match = 'WHERE account = ? AND reg_id = ? AND endpoint_tag = ?';
   if (response.status === 404 || response.status === 410) {
-    await env.DB.prepare(`DELETE FROM registrations ${match}`).bind(email, reg_id, endpoint).run();
+    await env.DB.prepare(`DELETE FROM registrations ${match}`).bind(account, reg_id, endpoint_tag).run();
   } else if (response.status === 429) {
     const until = retryAt(response.headers.get('Retry-After'));
     await env.DB.prepare(`UPDATE registrations SET retry_at = max(retry_at, ?) ${match}`)
-      .bind(until, email, reg_id, endpoint).run();
+      .bind(until, account, reg_id, endpoint_tag).run();
   }
 }
 
@@ -109,10 +137,12 @@ async function notice(request, env) {
     return 400;
   }
   if (!allowed(email, env)) return 204;
-  const { results } = await env.DB.prepare('SELECT * FROM registrations WHERE email = ? AND retry_at <= ?')
-    .bind(email, Date.now()).all();
+  const { account, key } = await storage(env, email);
+  const now = Date.now();
+  const { results } = await env.DB.prepare('SELECT * FROM registrations WHERE account = ? AND retry_at <= ? AND expires_at > ?')
+    .bind(account, now, now).all();
   // Pub/Sub retries would duplicate successful deliveries to other devices.
-  await Promise.allSettled(results.map(row => send(env, row)));
+  await Promise.allSettled(results.map(row => send(env, key, row)));
   return 204;
 }
 
@@ -132,6 +162,10 @@ async function route(request, env) {
 }
 
 export default {
+  async scheduled(_event, env) {
+    await env.DB.prepare('DELETE FROM registrations WHERE expires_at <= ?').bind(Date.now()).run();
+  },
+
   async fetch(request, env) {
     try {
       return new Response(null, { status: await route(request, env) });

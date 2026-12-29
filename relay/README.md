@@ -1,10 +1,19 @@
 # Layang personal wake relay
 
 This Worker turns authenticated Gmail notifications into encrypted UnifiedPush
-wake-ups. It never receives a Gmail access or refresh token. D1 contains the
-account email, registration ID, push endpoint, public key, auth secret and
-backoff deadline. Restrict database access and treat endpoints and auth values
-as secrets. Do not log bodies, authorization headers or outbound URLs.
+wake-ups. It never receives a Gmail access or refresh token. The Worker sees
+the email while routing. D1 stores HMAC-SHA256 account and endpoint tags,
+an opaque registration ID, expiry and backoff times. AES-256-GCM seals the
+endpoint, public key and auth secret with a fresh nonce per write and binds
+them to both tags, registration ID and expiry. A database export still reveals
+which devices belong together. Anyone able to replace the Worker could read
+live secrets. Restrict that access and never log bodies, headers or push URLs.
+
+Registrations stop receiving wakes 14 days after their last renewal. A daily
+03:17 UTC job deletes expired rows from the live table, not historical backups.
+Use a fresh database for the earlier plaintext prototype: `schema.sql` does
+not migrate or erase old data. Restart watchers to register again after a
+cutover or replacing either key. Until then clients rely on polling.
 
 ## Local checks
 
@@ -20,7 +29,7 @@ These checks need no cloud credentials or real subscriptions. `worker.test.js`
 uses generated signing and receiver keys, intercepts JWKS and push requests,
 and runs the actual schema and queries against in-memory SQLite. Its `decrypt`
 helper verifies the RFC 8291 body independently with Node crypto. For local
-Wrangler development, put the four settings below in an ignored `.dev.vars`,
+Wrangler development, put the six settings below in an ignored `.dev.vars`,
 then run `npx wrangler d1 execute layang-relay --local --file=schema.sql`
 and `npx wrangler dev`. Unlike tests, dev uses real Google keys and push URLs.
 
@@ -43,6 +52,13 @@ These steps change cloud resources. Run them yourself only when ready.
    | `ALLOWED_EMAILS` | Comma-separated personal Google account emails |
    | `PUBSUB_SERVICE_ACCOUNT` | Dedicated push service account email |
    | `PUBSUB_AUDIENCE` | Exact OIDC audience, e.g. `https://relay.example.org/pubsub` |
+   | `LOOKUP_KEY` | 32 random bytes as unpadded base64url for HMAC |
+   | `STORAGE_KEY` | Independent 32 random bytes as unpadded base64url for encryption |
+
+   Generate each key separately with a secure random generator. Keep them
+   outside D1 and source control. For example, pipe the output of
+   `node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('base64url'))"`
+   directly to `npx wrangler secret put NAME` for each key.
 
    `PUSH_ORIGINS` in `wrangler.toml` is a comma-separated list of exact
    HTTPS origins, without trailing slashes. Keep the KDE default unless you

@@ -1,9 +1,10 @@
 CREATE TABLE IF NOT EXISTS registrations (
-    email TEXT NOT NULL,
+    account TEXT NOT NULL,
     reg_id TEXT NOT NULL,
-    endpoint TEXT NOT NULL,
-    p256dh TEXT NOT NULL,
-    auth TEXT NOT NULL,
+    endpoint_tag TEXT NOT NULL,
+    sealed TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
     retry_at INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (email, reg_id)
+    PRIMARY KEY (account, reg_id)
 );
+CREATE INDEX IF NOT EXISTS registration_expiry ON registrations(expires_at);

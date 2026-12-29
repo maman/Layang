@@ -36,6 +36,8 @@ function setup(t, respond = () => new Response(null, { status: 201 })) {
   t.after(() => db.close());
   db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
   const env = {
+    LOOKUP_KEY: randomBytes(32).toString('base64url'),
+    STORAGE_KEY: randomBytes(32).toString('base64url'),
     ALLOWED_EMAILS: `${alice}, ${bob}`, DESKTOP_CLIENT_ID: desktop,
     PUBSUB_AUDIENCE: audience, PUBSUB_SERVICE_ACCOUNT: service,
     DB: {
@@ -137,6 +139,52 @@ test('upsert, routing, encrypted payload and deletion are scoped by verified ema
   assert.equal(pushes.length, 2);
 });
 
+test('missing, malformed or reused storage keys fail closed', async t => {
+  const { call, env, db } = setup(t);
+  for (const key of [undefined, 'bad', env.LOOKUP_KEY]) {
+    env.STORAGE_KEY = key;
+    assert.equal(await call('register', user, registration), 503);
+  }
+  assert.equal(db.prepare('SELECT count(*) AS n FROM registrations').get().n, 0);
+});
+
+test('renewals reseal private fields and copied records cannot redirect delivery', async t => {
+  const { call, db, notify, pushes } = setup(t);
+  const read = db.prepare('SELECT * FROM registrations');
+  assert.equal(await call('register', user, registration), 204);
+  const row = read.get();
+  for (const value of [alice, registration.endpoint, registration.auth, registration.p256dh]) {
+    assert.ok(!JSON.stringify(row).includes(value));
+  }
+  assert.equal(await call('register', user, registration), 204);
+  assert.notEqual(read.get().sealed.split('.')[0], row.sealed.split('.')[0]);
+  assert.equal(await call('register', await sign({ email: bob }), registration), 204);
+  db.prepare('UPDATE registrations SET sealed = ?, endpoint_tag = ?, expires_at = ? WHERE account != ?')
+    .run(row.sealed, row.endpoint_tag, row.expires_at, row.account);
+  assert.equal(await notify(bob), 204);
+  db.exec('UPDATE registrations SET expires_at = expires_at + 1');
+  assert.equal(await notify(), 204);
+  assert.equal(pushes.length, 0);
+});
+
+test('expiry stops wakes before cleanup and renewal extends only that device', async t => {
+  const { call, db, env, notify, pushes } = setup(t);
+  const start = Date.now();
+  const clock = t.mock.method(Date, 'now', () => start);
+  const next = { ...registration, reg_id: randomBytes(16).toString('base64url'), endpoint: origin + '/b' };
+  for (const device of [registration, next]) assert.equal(await call('register', user, device), 204);
+  const expiry = start + 14 * 86400000;
+  clock.mock.mockImplementation(() => expiry - 1);
+  assert.equal(await call('register', user, next), 204);
+  assert.equal(await notify(), 204);
+  assert.equal(pushes.length, 2);
+  clock.mock.mockImplementation(() => expiry);
+  assert.equal(await notify(), 204);
+  assert.deepEqual(pushes.slice(2).map(push => push.url), [next.endpoint]);
+  await worker.scheduled({}, env);
+  assert.deepEqual(db.prepare('SELECT reg_id FROM registrations').all().map(r => r.reg_id), [next.reg_id]);
+});
+
 test('429 persists across registration refresh and suppresses sends until Retry-After', async t => {
   let delay = '120';
   const { call, db, notify, pushes } = setup(t, () => new Response(null, {
@@ -162,13 +210,16 @@ test('fanout acknowledges failures, deleting only 404/410 endpoints', async t =>
     if (!status) throw new Error('offline');
     return new Response(null, { status });
   });
+  const retained = [];
   for (const status of [404, 410, 503, 302, 0]) {
+    const reg_id = randomBytes(16).toString('base64url');
+    if (![404, 410].includes(status)) retained.push(reg_id);
     assert.equal(await call('register', user, { ...registration,
-      endpoint: `${origin}/${status}`, reg_id: randomBytes(16).toString('base64url'),
+      endpoint: `${origin}/${status}`, reg_id,
     }), 204);
   }
   assert.equal(await notify(), 204);
   assert.equal(pushes.length, 5);
-  const rows = db.prepare('SELECT endpoint FROM registrations ORDER BY endpoint').all();
-  assert.deepEqual(rows.map(row => row.endpoint), [0, 302, 503].map(status => `${origin}/${status}`));
+  const rows = db.prepare('SELECT reg_id FROM registrations ORDER BY reg_id').all();
+  assert.deepEqual(rows.map(row => row.reg_id), retained.sort());
 });
