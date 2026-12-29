@@ -79,3 +79,25 @@ impl Vault {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run with `cargo test -p engine vault -- --ignored` in a session with a credential store.
+    #[test]
+    #[ignore = "needs the platform credential store"]
+    fn tokens_round_trip_replace_and_delete_in_the_platform_store() {
+        let vault = Vault::open().unwrap();
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let sub = format!("layang-test-{}-{nanos}", std::process::id());
+        assert_eq!(vault.load(&sub).unwrap(), None);
+        vault.save(&sub, "1//first").unwrap();
+        assert_eq!(vault.load(&sub).unwrap().as_deref(), Some("1//first"));
+        vault.save(&sub, "1//second").unwrap();
+        assert_eq!(vault.load(&sub).unwrap().as_deref(), Some("1//second"), "save replaces the entry");
+        vault.delete(&sub).unwrap();
+        assert_eq!(vault.load(&sub).unwrap(), None);
+        vault.delete(&sub).unwrap();
+    }
+}
