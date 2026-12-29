@@ -90,6 +90,12 @@ Kirigami.ApplicationWindow {
         if (sidebar.modal) sidebar.close()
         switch (name) {
         case "search": activateSearch(); break
+        case "about":
+            about.active = true
+            about.item.show()
+            about.item.raise()
+            about.item.requestActivate()
+            break
         case "reauth": onboarding.open("reauth", {email: account}); break
         case "refresh": mailbox.refresh(); break
         case "labels": mailbox.selection_labels(JSON.stringify(targets)); break
@@ -128,6 +134,21 @@ Kirigami.ApplicationWindow {
         }
     }
     Component.onCompleted: navigate("INBOX")
+    Loader {
+        id: about
+        active: false
+        sourceComponent: SettingsAboutWindow {
+            transientParent: window
+            width: Math.min(window.width, 820)
+            height: Math.min(window.height, window.wideScreen ? 540 : 900)
+            appIconSource: Qt.resolvedUrl("Layang16.svg")
+            aboutData: ({
+                copyrightStatement: "© 2026 Achmad Mahardi",
+                licenses: layangLicenses,
+                donateUrl: "https://github.com/sponsors/maman"
+            })
+        }
+    }
     Onboarding {
         id: onboarding
         parent: window.contentItem

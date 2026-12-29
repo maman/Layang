@@ -10,10 +10,6 @@ QQC2.ScrollView {
     property var aboutData: ({})
     property string appIconSource: ""
 
-    readonly property var fallbackLicenses: [
-        { name: "GNU General Public License Version 2", spdx: "GPL-2.0-only" },
-        { name: "GNU General Public License Version 3", spdx: "GPL-3.0-only" }
-    ]
     readonly property string displayName: aboutData?.displayName ?? "Layang"
     readonly property string version: aboutData?.version ?? "0.1.0"
     readonly property string shortDescription: aboutData?.shortDescription ?? "Gmail for KDE Plasma."
@@ -27,15 +23,7 @@ QQC2.ScrollView {
     }
     readonly property string donateUrl: aboutData?.donateUrl ?? ""
     readonly property string desktopFileId: aboutData?.desktopFileName ?? "io.github.maman.Layang"
-    readonly property string licenseStatement: {
-        if (aboutData?.licenseStatement !== undefined && aboutData.licenseStatement.length > 0)
-            return aboutData.licenseStatement
-        const list = aboutData?.licenses ?? fallbackLicenses
-        let names = []
-        for (let i = 0; i < list.length; ++i)
-            names.push(licenseLabel(list[i]))
-        return names.join(" or ")
-    }
+    readonly property string licenseNames: (aboutData?.licenses ?? []).join(qsTr(" or "))
     readonly property string componentsText: {
         if (aboutData?.componentsText !== undefined && aboutData.componentsText.length > 0)
             return aboutData.componentsText
@@ -63,19 +51,6 @@ QQC2.ScrollView {
     readonly property string appIcon: appIconSource || (aboutData?.programLogo ?? "") || (aboutData?.programIconName ?? "") || Kirigami.Settings.applicationWindowIcon || "mail-client"
     readonly property bool narrow: width < 600
     readonly property color borderColor: Qt.alpha(Kirigami.Theme.textColor, Kirigami.Theme.backgroundColor.hslLightness > 0.5 ? 0.16 : 0.13)
-
-    function licenseLabel(license) {
-        if (!license)
-            return ""
-        const name = license.name ?? ""
-        const spdx = license.spdx ?? ""
-        const combined = name + " " + spdx
-        if (/GPL.*(?:v?2|2\.0)/i.test(combined))
-            return "GNU General Public License Version 2"
-        if (/GPL.*(?:v?3|3\.0)/i.test(combined))
-            return "GNU General Public License Version 3"
-        return name || spdx
-    }
 
     clip: true
     contentWidth: availableWidth
@@ -188,9 +163,9 @@ QQC2.ScrollView {
 
                             QQC2.Label {
                                 Layout.fillWidth: true
-                                visible: page.licenseStatement.length > 0
+                                visible: page.licenseNames.length > 0
                                 textFormat: Text.PlainText
-                                text: qsTr("License: %1").arg(page.licenseStatement)
+                                text: qsTr("License: %1").arg(page.licenseNames)
                                 color: Kirigami.Theme.disabledTextColor
                                 wrapMode: Text.Wrap
                             }

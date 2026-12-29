@@ -1,6 +1,7 @@
 #include "shell.h"
 #include "layang/src/gmail/desktop.cxxqt.h"
 
+#include <kaboutdata.h>
 #include <QApplication>
 #include <QBuffer>
 #include <QIcon>
@@ -136,6 +137,13 @@ int runLayang() {
     char name[] = "layang";
     char *argv[] = {name, nullptr};
     QApplication app(argc, argv);
+    KAboutData about("layang", "Layang", "0.1.0");
+    about.setLicense(KAboutLicense::GPL_V2, KAboutLicense::OnlyThisVersion);
+    about.addLicense(KAboutLicense::GPL_V3, KAboutLicense::OnlyThisVersion);
+    KAboutData::setApplicationData(about);
+    QStringList licenses;
+    for (const auto &license : about.licenses())
+        licenses.append(license.name(KAboutLicense::FullName));
     app.setDesktopFileName("io.github.maman.Layang");
     app.setApplicationDisplayName("Layang");
     if (!QIcon::hasThemeIcon("mail-folder-inbox")) QIcon::setThemeName("breeze");
@@ -150,6 +158,7 @@ int runLayang() {
     profile.setUrlRequestInterceptor(&filter);
     profile.installUrlSchemeHandler("mail", &handler);
     QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty("layangLicenses", licenses);
     engine.rootContext()->setContextProperty("mailbox", &mailbox);
     engine.rootContext()->setContextProperty("mailProfile", &profile);
     engine.load(QUrl("qrc:/qml/Main.qml"));
