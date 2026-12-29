@@ -92,6 +92,9 @@ Kirigami.ApplicationWindow {
         case "search": activateSearch(); break
         case "reauth": onboarding.open("reauth", {email: account}); break
         case "refresh": mailbox.refresh(); break
+        case "labels": mailbox.selection_labels(JSON.stringify(targets)); break
+        case "move": dialogs.open(name, {threads: targets, source: folderTitle}); break
+        case "snooze": dialogs.open(name, {threads: targets}); break
         case "unsubscribe": dialogs.open(name, {sender: reader.latestMessage()?.from, email: account}); break
         case "archive": case "delete": case "read": case "unread": case "star": case "unstar": case "spam": case "notSpam":
             change(name); break
@@ -109,7 +112,19 @@ Kirigami.ApplicationWindow {
         id: dialogs
         folders: window.folders
         onAction: (name, data) => {
-            if (name === "unsubscribe") window.showPassiveNotification(qsTr("One-click unsubscribe is not available yet. No request was sent."))
+            switch (name) {
+            case "labels":
+                if (data.add.length || data.remove.length) window.change(name, data)
+                break
+            case "move": {
+                const source = window.folders.find(f => !f.icon && f.id === window.viewId)
+                window.change(name, {threads: data.threads, add: [data.labelId], remove: source ? [source.id] : []})
+                break
+            }
+            case "snooze": window.change(name, data); break
+            case "unsubscribe": window.showPassiveNotification(qsTr("One-click unsubscribe is not available yet. No request was sent.")); break
+            default: window.showPassiveNotification(qsTr("This action is not available yet."))
+            }
         }
     }
     Component.onCompleted: navigate("INBOX")
@@ -140,11 +155,21 @@ Kirigami.ApplicationWindow {
                 if (e.label === window.viewId) threads.reset(e.count, false)
                 break
             case "page":
-                if (e.label === window.viewId) threads.receive(e.offset, e.rows)
+                if (e.label === window.viewId) {
+                    threads.receive(e.offset, e.rows)
+                    if (window.reading) reader.row = e.rows.find(row => row.thread === reader.thread) ?? reader.row
+                }
                 break
             case "selection":
                 if (threads.multi) threads.selectedIds = e.threads
                 break
+            case "selectionLabels": {
+                if (e.threads.length !== window.targets.length || e.threads.some((id, i) => id !== window.targets[i])) break
+                const labels = {}
+                for (const id in e.counts) labels[id] = e.counts[id] === e.threads.length ? "all" : "some"
+                dialogs.open("labels", {threads: e.threads, labels})
+                break
+            }
             case "thread": reader.showThread(e); break
             case "body": case "bodyError": reader.showBody(e); break
             case "changed": {

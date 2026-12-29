@@ -113,11 +113,13 @@ Kirigami.SearchDialog {
         let height = 41
         if (rows.length === 0)
             return height + 70
-        height += 31 // list top inset + section header
+        height += 18 + sectionFont.height + 2 + Kirigami.Units.smallSpacing
         for (const item of rows)
             height += item.kind === "create" ? 37 : 34
-        return height + 4
+        return height + Kirigami.Units.largeSpacing
     }
+
+    FontMetrics { id: sectionFont; font.pixelSize: 12 }
 
     title: ""
     font.pixelSize: 15
@@ -199,7 +201,7 @@ Kirigami.SearchDialog {
         text: sectionLabel.section
         textFormat: Text.PlainText
         color: Kirigami.Theme.disabledTextColor
-        font.pixelSize: 12
+        font: sectionFont.font
         elide: Text.ElideRight
         maximumLineCount: 1
     }
@@ -211,19 +213,20 @@ Kirigami.SearchDialog {
         readonly property bool current: ListView.isCurrentItem || (root.currentItem === null && index === 0)
         readonly property bool isCreate: row.modelData.kind === "create"
 
-        x: 6
-        width: ListView.view ? ListView.view.width - 12 : 400
+        width: ListView.view ? ListView.view.width : 400
         height: row.isCreate ? 37 : 34
         hoverEnabled: true
         padding: 0
-        leftPadding: row.isCreate ? 10 : 10 + (row.modelData.depth || 0) * 22
-        rightPadding: 10
+        leftPadding: 16 + (row.modelData.depth || 0) * 22
+        rightPadding: 16
         topPadding: row.isCreate ? 4 : 0
         bottomPadding: 0
         activeFocusOnTab: false
         Accessible.name: row.isCreate ? qsTr("Create Label “%1”").arg(root.trimmedQuery) : row.modelData.name
         background: Rectangle {
             anchors.fill: parent
+            anchors.leftMargin: 6
+            anchors.rightMargin: 6
             anchors.topMargin: row.isCreate ? 0 : 1
             anchors.bottomMargin: row.isCreate ? 0 : 1
             radius: row.isCreate ? 0 : 4

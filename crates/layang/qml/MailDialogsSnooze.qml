@@ -121,16 +121,13 @@ Kirigami.Dialog {
         return cellDate.getTime() >= today.getTime() && cellDate.getMonth() === month && cellDate.getFullYear() === year
     }
 
-    function snoozePreset(preset) {
-        snoozed(threads, preset.at.getTime())
-        close()
-    }
+    readonly property double customWake: new Date(selectedDate.getFullYear(), selectedDate.getMonth(),
+                                                 selectedDate.getDate(), hours, minutes).getTime()
 
-    function snoozeCustom() {
-        const h = Math.max(0, Math.min(23, Number(hours) || 0))
-        const m = Math.max(0, Math.min(59, Number(minutes) || 0))
-        const at = new Date(selectedDate.getFullYear(), selectedDate.getMonth(), selectedDate.getDate(), h, m, 0, 0)
-        snoozed(threads, at.getTime())
+    function snoozeAt(wake) {
+        nowMs = Date.now()
+        if (wake <= nowMs) return
+        snoozed(threads, wake)
         close()
     }
 
@@ -169,7 +166,8 @@ Kirigami.Dialog {
                 text: qsTr("Snooze")
                 iconName: "chronometer"
                 primary: true
-                onClicked: root.snoozeCustom()
+                enabled: root.customWake > root.nowMs
+                onClicked: root.snoozeAt(root.customWake)
             }
             MailDialogsButton {
                 text: qsTr("Cancel")
@@ -220,6 +218,8 @@ Kirigami.Dialog {
                             Layout.fillWidth: true
                             implicitHeight: 34
                             hoverEnabled: true
+                            enabled: modelData.at.getTime() > root.nowMs
+                            opacity: enabled ? 1 : 0.45
                             padding: 0
                             background: Rectangle {
                                 color: presetRow.hovered || presetRow.visualFocus
@@ -263,7 +263,7 @@ Kirigami.Dialog {
                                     }
                                 }
                             }
-                            onClicked: root.snoozePreset(presetRow.modelData)
+                            onClicked: root.snoozeAt(modelData.at.getTime())
                         }
                     }
                 }

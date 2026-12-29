@@ -36,6 +36,8 @@ mod ffi {
         #[qinvokable]
         fn select_all(self: &Mailbox);
         #[qinvokable]
+        fn selection_labels(self: &Mailbox, threads: &QString);
+        #[qinvokable]
         fn open(self: &Mailbox, thread: i64);
         #[qinvokable]
         fn read(self: &Mailbox, id: &QString);
@@ -63,6 +65,7 @@ enum Command {
     Results(Vec<String>, u64),
     Page(u32),
     SelectAll,
+    SelectionLabels(Vec<i64>),
     Open(ThreadKey),
     Read(String, u64),
     Change(String),
@@ -118,6 +121,11 @@ impl ffi::Mailbox {
     }
     fn select_all(&self) {
         self.send(Command::SelectAll);
+    }
+    fn selection_labels(&self, threads: &QString) {
+        if let Ok(ids) = serde_json::from_str(&threads.to_string()) {
+            self.send(Command::SelectionLabels(ids));
+        }
     }
     fn open(&self, thread: i64) {
         self.selection.fetch_add(1, Ordering::Relaxed);
@@ -385,6 +393,17 @@ struct Cache {
 }
 
 impl Cache {
+    fn selection_labels(&self, ui: &Ui, threads: &[i64]) -> engine::store::Result<()> {
+        let mut counts = std::collections::BTreeMap::new();
+        for &key in threads {
+            for id in self.reader.thread_labels(ACCOUNT, ThreadKey(key))? {
+                *counts.entry(id).or_insert(0_usize) += 1;
+            }
+        }
+        emit_view(ui, self.view, json!({"type":"selectionLabels","threads":threads,"counts":counts}));
+        Ok(())
+    }
+
     fn handle(&mut self, ui: &Ui, command: Command) -> engine::store::Result<()> {
         match command {
             Command::Folder(label, view) => {
@@ -425,6 +444,7 @@ impl Cache {
                 emit_view(ui, self.view, json!({"type":"selection","threads":ids}));
                 return Ok(());
             }
+            Command::SelectionLabels(threads) => return self.selection_labels(ui, &threads),
             Command::Page(offset) => {
                 let mut rows = Vec::new();
                 let page = if self.label.starts_with("~search:") {
