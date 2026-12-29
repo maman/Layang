@@ -93,13 +93,42 @@ with the original relay URL and unset both variables before restarting.
 This deletes the registration and unregisters with KDE. It leaves Gmail's
 account-wide watch to expire unless another client renews it.
 
+## Measure notification latency locally
+
+Run `LAYANG_PUSH_TIMING=1 gmail watch` to opt this device in. Restart without
+the flag to disable output and clear the preference on the next successful
+registration. The Worker seals the preference with the device keys. It sends
+the Pub/Sub publication, Worker arrival and pre-encryption times only inside
+that device's encrypted wake. No new server logs, metrics service or schema
+changes are needed. An older relay still delivers wakes without these times.
+
+Read only stderr lines prefixed `push_timing `. Each JSON sample contains
+durations and success flags, never raw timestamps or identifiers. The watcher
+suppresses `LAYANG_DEV_TRACE` request paths in this mode. Other CLI output is
+not part of the sample. Timing patterns can still reveal activity.
+
+- `wake` is null without a push. For coalesced wakes it describes the latest
+  one: `pubsub_ms` ends at Worker arrival, `relay_prepare_ms` covers verification
+  and lookup, and `transport_ms` includes encryption and delivery to D-Bus.
+  `decrypt_us` is part of `wake_to_sync_ms`, not an extra delay.
+- `history_ms` and `metadata_ms` are totals within `sync_ms`, including any
+  quota waits or credential refresh. `sync_ok` reports the sync outcome.
+- `portal_ms` runs from queueing a notification to the desktop portal's reply,
+  not banner display. `portal_ok` and `oldest_mail_age_ms` appear only on a
+  notification attempt. Age uses Gmail's oldest pending `internalDate`; it
+  does not prove that a particular message caused the wake.
+
+Cross-machine durations depend on clock accuracy. Missing, negative or over-24h
+clock differences appear as null. Local operation timings use a monotonic clock.
+
 ## Wire contract
 
 Use JSON and `Authorization: Bearer <Google ID token>`. Both routes check
 Google JWKS signatures (RS256), issuer, expiry, audience and verified email.
 Email matching trims whitespace and lowercases; aliases are not rewritten.
 
-- `POST /register` uses a desktop ID token and `{reg_id,endpoint,p256dh,auth}`.
+- `POST /register` uses a desktop ID token and `{reg_id,endpoint,p256dh,auth}`
+  with optional boolean `timing` (default false).
   Encode 16 random registration bytes, a 65-byte uncompressed P-256 point
   and 16 auth bytes as unpadded base64url. The endpoint is an ordinary HTTPS
   URL (maximum 1000 bytes). Repeat with the same email and ID to update it.
@@ -108,8 +137,10 @@ Email matching trims whitespace and lowercases; aliases are not rewritten.
 - `POST /pubsub` uses the pinned service account token. `message.data` is
   base64 of UTF-8 JSON `{emailAddress,historyId}`. For each eligible registration
   the Worker sends one binary POST (`Content-Encoding: aes128gcm`,
-  `Content-Type: application/octet-stream`, `TTL: 300`) containing only encrypted
-  `{"v":1,"r":["<reg_id>"]}`. No redirects, VAPID, history ID or email in the push.
+  `Content-Type: application/octet-stream`, `TTL: 300`) containing encrypted
+  `{"v":1,"r":["<reg_id>"]}`. Opted-in wakes add `timing` with `published`,
+  `received` and `prepared` in Unix milliseconds. No redirects, VAPID, history
+  ID or email in the push.
 
 Valid notices return 204 even if delivery fails. A 404/410 removes the stale
 registration. A 429 suppresses future sends until `Retry-After` (seconds or HTTP

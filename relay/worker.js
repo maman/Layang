@@ -55,13 +55,14 @@ function checkEndpoint(endpoint, env) {
 }
 
 async function register(request, env, email) {
-  let regId, endpoint, p256dh, auth;
+  let regId, endpoint, p256dh, auth, timing;
   const remove = request.method === 'DELETE';
   try {
     const data = await request.json();
     regId = data.reg_id;
     checkBytes(regId, 16);
     if (!remove) {
+      timing = data.timing === true;
       endpoint = checkEndpoint(data.endpoint, env);
       auth = data.auth;
       checkBytes(auth, 16);
@@ -83,7 +84,7 @@ async function register(request, env, email) {
     const expiresAt = Date.now() + 14 * 86400000;
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const ciphertext = await crypto.subtle.encrypt(parameters(iv, account, regId, endpointTag, expiresAt),
-      key, utf8.encode(JSON.stringify({ endpoint, p256dh, auth })));
+      key, utf8.encode(JSON.stringify({ endpoint, p256dh, auth, timing })));
     const sealed = `${base64url.encode(iv)}.${base64url.encode(new Uint8Array(ciphertext))}`;
     await env.DB.prepare(`INSERT INTO registrations (account, reg_id, endpoint_tag, sealed, expires_at)
       VALUES (?, ?, ?, ?, ?) ON CONFLICT(account, reg_id) DO UPDATE SET
@@ -100,13 +101,15 @@ function retryAt(value) {
   return Number.isSafeInteger(time) ? time : now + 60000;
 }
 
-async function send(env, key, { account, reg_id, endpoint_tag, sealed, expires_at }) {
+async function send(env, key, { account, reg_id, endpoint_tag, sealed, expires_at }, received, published) {
   const [nonce, ciphertext] = sealed.split('.');
   const params = parameters(checkBytes(nonce, 12), account, reg_id, endpoint_tag, expires_at);
   const clear = await crypto.subtle.decrypt(params, key, base64url.decode(ciphertext));
-  const { endpoint, p256dh, auth } = JSON.parse(new TextDecoder().decode(clear));
+  const { endpoint, p256dh, auth, timing } = JSON.parse(new TextDecoder().decode(clear));
   const url = checkEndpoint(endpoint, env);
-  const plaintext = utf8.encode(JSON.stringify({ v: 1, r: [reg_id] }));
+  const wake = { v: 1, r: [reg_id] };
+  if (timing) wake.timing = { published, received, prepared: Date.now() };
+  const plaintext = utf8.encode(JSON.stringify(wake));
   const body = await encryptNotification({ endpoint, keys: { p256dh, auth } }, plaintext, { pad: false });
   const response = await fetch(url, {
     method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(5000),
@@ -125,10 +128,11 @@ async function send(env, key, { account, reg_id, endpoint_tag, sealed, expires_a
   }
 }
 
-async function notice(request, env) {
-  let email;
+async function notice(request, env, received) {
+  let email, published;
   try {
     const { message } = await request.json();
+    if (typeof message.publishTime === 'string') published = Date.parse(message.publishTime);
     const encoded = message.data.replace(/\+/g, '-').replace(/\//g, '_');
     const data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(base64url.decode(encoded)));
     email = normalize(data.emailAddress);
@@ -142,11 +146,12 @@ async function notice(request, env) {
   const { results } = await env.DB.prepare('SELECT * FROM registrations WHERE account = ? AND retry_at <= ? AND expires_at > ?')
     .bind(account, now, now).all();
   // Pub/Sub retries would duplicate successful deliveries to other devices.
-  await Promise.allSettled(results.map(row => send(env, key, row)));
+  await Promise.allSettled(results.map(row => send(env, key, row, received, published)));
   return 204;
 }
 
 async function route(request, env) {
+  const received = Date.now();
   const path = new URL(request.url).pathname;
   const pubsub = path === '/pubsub';
   if (!pubsub && path !== '/register') return 404;
@@ -155,7 +160,7 @@ async function route(request, env) {
   if (!email) return 401;
   if (pubsub) {
     if (email !== normalize(env.PUBSUB_SERVICE_ACCOUNT)) return 403;
-    return notice(request, env);
+    return notice(request, env, received);
   }
   if (!allowed(email, env)) return 403;
   return register(request, env, email);

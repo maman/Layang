@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ashpd::zbus::{
     self, Connection, Proxy,
@@ -31,28 +31,61 @@ struct Keys {
     auth: Zeroizing<[u8; 16]>,
 }
 
+// Cross-host clock differences are estimates. Ignore skew and implausible timestamps
+// rather than printing a negative duration or an epoch value as a latency.
+pub(super) fn elapsed_ms(end: i64, start: i64) -> Option<i64> {
+    end.checked_sub(start).filter(|ms| (0..=24 * HOUR).contains(ms))
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct WakeTiming {
+    #[serde(skip)]
+    pub(super) arrival: Instant,
+    pubsub_ms: Option<i64>,
+    relay_prepare_ms: Option<i64>,
+    transport_ms: Option<i64>,
+    decrypt_us: u128,
+}
+
 impl Keys {
-    fn accepts(&self, data: &[u8]) -> bool {
+    fn accept(&self, data: &[u8]) -> Option<WakeTiming> {
         #[derive(serde::Deserialize)]
         struct Wake {
             v: u8,
             r: Vec<String>,
+            #[serde(default)]
+            timing: serde_json::Value,
         }
+        let arrival = Instant::now();
+        let now = now_ms();
         // ece allocates a buffer of the sender's declared record size before authentication.
-        let Some(rs) = data.get(16..20).and_then(|s| s.try_into().ok()).map(u32::from_be_bytes) else { return false };
+        let rs = u32::from_be_bytes(data.get(16..20)?.try_into().ok()?);
         if data.len() > 4096 || !(18..=4096).contains(&rs) {
-            return false;
+            return None;
         }
-        let Ok(key) = self.pair.raw_components() else { return false };
-        let Ok(body) = ece::decrypt(&key, &*self.auth, data) else { return false };
-        serde_json::from_slice::<Wake>(&body).is_ok_and(|wake| wake.v == 1 && wake.r.contains(&self.id))
+        let key = self.pair.raw_components().ok()?;
+        let body = ece::decrypt(&key, &*self.auth, data).ok()?;
+        let wake: Wake = serde_json::from_slice(&body).ok()?;
+        if wake.v != 1 || !wake.r.contains(&self.id) {
+            return None;
+        }
+        let published = wake.timing["published"].as_i64();
+        let received = wake.timing["received"].as_i64();
+        let prepared = wake.timing["prepared"].as_i64();
+        Some(WakeTiming {
+            arrival,
+            pubsub_ms: received.zip(published).and_then(|(end, start)| elapsed_ms(end, start)),
+            relay_prepare_ms: prepared.zip(received).and_then(|(end, start)| elapsed_ms(end, start)),
+            transport_ms: prepared.and_then(|start| elapsed_ms(now, start)),
+            decrypt_us: arrival.elapsed().as_micros(),
+        })
     }
 }
 
 enum Event {
     Endpoint(String),
     Gone,
-    Wake,
+    Wake(WakeTiming),
 }
 
 struct Connector {
@@ -101,9 +134,9 @@ impl Connector {
             return Args::new();
         }
         if let Some(data) = args.remove("message").and_then(|v| Vec::<u8>::try_from(v).ok())
-            && self.keys.accepts(&data)
+            && let Some(timing) = self.keys.accept(&data)
         {
-            self.emit(Event::Wake);
+            self.emit(Event::Wake(timing));
         }
         args.retain(|key, _| key == "id");
         args
@@ -260,7 +293,8 @@ impl Channel {
     fn register(&self, gmail: &mut Gmail, endpoint: &str) -> Result<i64, String> {
         let identity = gmail.access.identity(&gmail.http, &gmail.client, &gmail.sub).map_err(err)?;
         let body = serde_json::json!({"reg_id": self.keys.id, "endpoint": endpoint,
-            "p256dh": B64.encode(self.keys.pair.pub_as_raw().map_err(err)?), "auth": B64.encode(*self.keys.auth)});
+            "p256dh": B64.encode(self.keys.pair.pub_as_raw().map_err(err)?), "auth": B64.encode(*self.keys.auth),
+            "timing": gmail.timing.is_some()});
         let url = format!("{}/register", self.relay.trim_end_matches('/'));
         let res = gmail.http.post_json(&url, &identity, body.to_string()).map_err(err)?;
         drop(identity);
@@ -278,12 +312,12 @@ impl Channel {
         Ok((now + 24 * HOUR).min(expiry - 60_000))
     }
 
-    pub(super) fn update(&mut self, gmail: &mut Gmail) -> bool {
-        let mut woke = false;
+    pub(super) fn update(&mut self, gmail: &mut Gmail) -> Option<WakeTiming> {
+        let mut latest = None;
         for event in self.events.try_iter() {
             match event {
-                Event::Wake => {
-                    woke = true;
+                Event::Wake(timing) => {
+                    latest = Some(timing);
                     if matches!(self.watch, Watch::AwaitingWake) {
                         self.watch = Watch::Active;
                         println!("private push active");
@@ -318,7 +352,7 @@ impl Channel {
                 }
             }
         }
-        woke
+        latest
     }
 
     pub(super) fn interval(&mut self, woke: bool, incoming: Option<i64>) -> Duration {
@@ -345,12 +379,28 @@ mod tests {
         let public = pair.pub_as_raw().unwrap();
         let keys = Keys { id: "here".into(), pair, auth: Zeroizing::new(auth) };
         let mut data = ece::encrypt(&public, &auth, br#"{"v":1,"r":["here"]}"#).unwrap();
-        assert!(keys.accepts(&data));
-        assert!(!keys.accepts(&ece::encrypt(&public, &auth, br#"{"v":1,"r":["elsewhere"]}"#).unwrap()));
+        assert!(keys.accept(&data).unwrap().pubsub_ms.is_none());
+        assert!(keys.accept(&ece::encrypt(&public, &auth, br#"{"v":1,"r":["elsewhere"]}"#).unwrap()).is_none());
         data[96] ^= 1;
-        assert!(!keys.accepts(&data));
+        assert!(keys.accept(&data).is_none());
         data[16..20].fill(255);
-        assert!(!keys.accepts(&data));
+        assert!(keys.accept(&data).is_none());
+    }
+
+    #[test]
+    fn wake_reports_only_durations_even_with_clock_skew() {
+        let (pair, auth) = ece::generate_keypair_and_auth_secret().unwrap();
+        let public = pair.pub_as_raw().unwrap();
+        let keys = Keys { id: "private".into(), pair, auth: Zeroizing::new(auth) };
+        let body = br#"{"v":1,"r":["private"],"timing":{"published":1700000000000,"received":1700000000123,"prepared":1700000000168}}"#;
+        let wake = keys.accept(&ece::encrypt(&public, &auth, body).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&wake).unwrap(),
+            serde_json::json!({
+                "pubsub_ms":123,"relay_prepare_ms":45,"transport_ms":null,"decrypt_us":wake.decrypt_us
+            })
+        );
+        assert_eq!(elapsed_ms(10, 11), None);
     }
 
     #[test]

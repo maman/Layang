@@ -139,6 +139,22 @@ test('upsert, routing, encrypted payload and deletion are scoped by verified ema
   assert.equal(pushes.length, 2);
 });
 
+test('only opted-in devices get timing inside the encrypted wake', async t => {
+  const { call, pushes } = setup(t);
+  const published = Date.now() - 1777;
+  const received = Date.now();
+  t.mock.method(Date, 'now', () => received);
+  const data = Buffer.from(JSON.stringify({ emailAddress: alice, historyId: '87654' })).toString('base64');
+  const message = { data, publishTime: new Date(published).toISOString(), messageId: 'private' };
+  for (const timing of [true, false]) {
+    assert.equal(await call('register', user, { ...registration, timing }), 204);
+    assert.equal(await call('pubsub', publisher, { message }), 204);
+    const expected = { v: 1, r: [registration.reg_id] };
+    if (timing) expected.timing = { published, received, prepared: received };
+    assert.deepEqual(decrypt(pushes.at(-1).body), expected);
+  }
+});
+
 test('missing, malformed or reused storage keys fail closed', async t => {
   const { call, env, db } = setup(t);
   for (const key of [undefined, 'bad', env.LOOKUP_KEY]) {

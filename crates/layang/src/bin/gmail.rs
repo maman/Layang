@@ -173,6 +173,12 @@ fn migrate_token_file(dir: &std::path::Path, client: &OAuthClient) -> Result<(),
     Ok(())
 }
 
+#[derive(Default)]
+struct SyncTiming {
+    history: Duration,
+    metadata: Duration,
+}
+
 /// Both one-shot and background sessions retain only the account id and short-lived access.
 struct Gmail {
     client: OAuthClient,
@@ -183,11 +189,13 @@ struct Gmail {
     started: Instant,
     priority: Priority,
     calls: u32,
+    timing: Option<SyncTiming>,
 }
 
 impl Gmail {
     /// One Gmail call: waits for quota, refreshes the access token once on 401.
     fn fetch(&mut self, req: &Request) -> Result<String, ApiError> {
+        let started = self.timing.as_ref().map(|_| Instant::now());
         loop {
             let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
             match self.bucket.try_take(req.cost(), self.priority, now) {
@@ -197,19 +205,27 @@ impl Gmail {
         }
         self.calls += 1;
         let url = format!("{GMAIL_BASE}{}", req.path());
-        self.access.request(
+        let response = self.access.request(
             || oauth::renew_access(&self.http, &self.client, &self.sub),
             |token| {
                 let res = match req.body() {
                     Some(json) => self.http.post_json(&url, token, json),
                     None => self.http.get(&url, token),
                 }?;
-                if std::env::var_os("LAYANG_DEV_TRACE").is_some() {
+                if self.timing.is_none() && std::env::var_os("LAYANG_DEV_TRACE").is_some() {
                     eprintln!("  {} -> {} ({} bytes)", req.path(), res.status, res.body.len());
                 }
                 res.ok()
             },
-        )
+        );
+        if let (Some(timing), Some(start)) = (&mut self.timing, started) {
+            match req {
+                Request::HistoryList { .. } => timing.history += start.elapsed(),
+                Request::MessageGet { .. } => timing.metadata += start.elapsed(),
+                _ => (),
+            }
+        }
+        response
     }
 }
 
@@ -242,6 +258,7 @@ impl Session {
             started: Instant::now(),
             priority: Priority::Incremental,
             calls: 0,
+            timing: None,
         };
         Ok(Session { gmail, store, events, reader, new_mail: None })
     }

@@ -8,7 +8,10 @@ use ashpd::desktop::notification::{Notification, NotificationProxy};
 use ashpd::zbus::{Connection, Proxy};
 use futures_util::StreamExt;
 
-use super::{AccountAccess, Session, engine_heap, err, push::Channel};
+use super::{
+    AccountAccess, Session, engine_heap, err, now_ms,
+    push::{Channel, elapsed_ms},
+};
 use engine::oauth::DesktopEvent;
 
 pub(super) fn run() -> Result<(), String> {
@@ -28,14 +31,18 @@ pub(super) fn run() -> Result<(), String> {
     let access = AccountAccess::watch(rx).map_err(err)?;
     let mut session = Session::open()?;
     session.gmail.access = access;
+    let measure = std::env::var("LAYANG_PUSH_TIMING").as_deref() == Ok("1");
     let sender = (*push_events.upgrade().ok_or("desktop monitor stopped")?).clone();
     let mut push = Channel::start(&session, &handle, sender).unwrap_or_else(|error| {
         eprintln!("push: {error}; polling");
         None
     });
     loop {
-        let woke = push.as_mut().is_some_and(|channel| channel.update(&mut session.gmail));
+        session.gmail.timing = measure.then(Default::default);
+        let wake = push.as_mut().and_then(|channel| channel.update(&mut session.gmail));
+        let started = Instant::now();
         let sync = session.sync(50);
+        let sync_ms = started.elapsed().as_millis();
         if let Err(error) = &sync {
             eprintln!("sync: {error}");
         }
@@ -44,15 +51,34 @@ pub(super) fn run() -> Result<(), String> {
             continue;
         }
         let interval = match &mut push {
-            Some(channel) if sync.is_ok() => channel.interval(woke, session.new_mail),
+            Some(channel) if sync.is_ok() => channel.interval(wake.is_some(), session.new_mail),
             _ => Duration::from_mins(1),
         };
-        if !access.paused() && session.new_mail.take().is_some() {
-            handle.spawn(async {
-                if let Err(error) = notify().await {
+        let incoming = if access.paused() { None } else { session.new_mail.take() };
+        let timing = session.gmail.timing.as_ref().map(|t| {
+            serde_json::json!({
+                "wake": wake,
+                "wake_to_sync_ms": wake.as_ref().map(|w| started.duration_since(w.arrival).as_millis()),
+                "sync_ok": sync.is_ok(), "sync_ms": sync_ms,
+                "history_ms": t.history.as_millis(), "metadata_ms": t.metadata.as_millis(),
+            })
+        });
+        if let Some(received) = incoming {
+            let queued = Instant::now();
+            handle.spawn(async move {
+                let result = notify().await;
+                if let Some(mut row) = timing {
+                    row["portal_ms"] = serde_json::json!(queued.elapsed().as_millis());
+                    row["portal_ok"] = result.is_ok().into();
+                    row["oldest_mail_age_ms"] = elapsed_ms(now_ms(), received).into();
+                    eprintln!("push_timing {row}");
+                }
+                if let Err(error) = result {
                     eprintln!("notification: {error}");
                 }
             });
+        } else if let Some(row) = timing {
+            eprintln!("push_timing {row}");
         }
         access.wait(interval).map_err(err)?;
     }
