@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["crates/engine", "crates/layang", "crates/layang-krunner"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+engine = { path = "crates/engine" }
+ammonia = "4"
+mimalloc = { version = "0.1.52", default-features = false, features = ["extended"] }
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+# Internal, unpublished crates: each module has one documented error enum.
+missing_errors_doc = "allow"

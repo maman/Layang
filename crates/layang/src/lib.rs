@@ -1,0 +1,12 @@
+//! The Layang app: the Qt bridge (not built in this prototype) and the engine heap allocator.
+
+pub mod engine_heap;
+
+/// SQLite's current and high-water heap use in bytes, the other half of the engine gauge.
+#[must_use]
+#[allow(unsafe_code)]
+pub fn sqlite_memory() -> (usize, usize) {
+    // SAFETY: both functions only read SQLite's global memory counters.
+    let (now, peak) = unsafe { (rusqlite::ffi::sqlite3_memory_used(), rusqlite::ffi::sqlite3_memory_highwater(0)) };
+    (usize::try_from(now).unwrap_or(0), usize::try_from(peak).unwrap_or(0))
+}
