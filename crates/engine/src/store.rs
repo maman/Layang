@@ -9,6 +9,9 @@ use std::thread::{self, JoinHandle};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
+mod drafts;
+pub use drafts::{DraftTransfer, DraftWrite};
+
 use crate::model::{
     AccountKey, BodyRow, Cause, DueOp, HistoryChange, HistoryId, INBOX, Intent, LabelChange, Labels, MessageMeta, OpId,
     OpOutcome, PageCursor, StoreEvent, SyncBatch, ThreadKey, ThreadRow, UNREAD, View, ViewCount,
@@ -32,6 +35,13 @@ CREATE TABLE IF NOT EXISTS view_count(account_key INT, view TEXT, threads INT, u
 CREATE TABLE IF NOT EXISTS pending_op(op_id INTEGER PRIMARY KEY AUTOINCREMENT, account_key INT, thread_key INT,
   payload TEXT, state INT, not_before INT, attempts INT);
 CREATE INDEX IF NOT EXISTS op_due ON pending_op(state, not_before) WHERE state < 2;
+CREATE TABLE IF NOT EXISTS draft_transfer(
+  op_id INTEGER PRIMARY KEY, src INT NOT NULL, dst INT NOT NULL CHECK(dst != src),
+  src_id TEXT, dst_id TEXT, src_raw BLOB NOT NULL, dst_raw BLOB NOT NULL,
+  reversing INT NOT NULL DEFAULT 0, UNIQUE(src, src_id));
+CREATE TRIGGER IF NOT EXISTS expire_transfer AFTER DELETE ON pending_op WHEN OLD.thread_key IS NULL BEGIN
+  DELETE FROM draft_transfer WHERE op_id = OLD.op_id;
+END;
 CREATE TABLE IF NOT EXISTS snooze(thread_key INTEGER PRIMARY KEY, account_key INT, wake_ts INT,
   tombstone INT);
 CREATE INDEX IF NOT EXISTS snooze_due ON snooze(wake_ts) WHERE tombstone = 0;
@@ -129,6 +139,9 @@ enum StoreMsg {
     Sync { batch: SyncBatch, reply: Reply<()> },
     Intent { account: AccountKey, thread: ThreadKey, intent: Intent, now: i64, reply: Reply<Option<OpId>> },
     Undo { op_id: OpId, reply: Reply<Option<OpId>> },
+    Transfer { draft: DraftTransfer, reply: Reply<OpId> },
+    TakeDraft { account: AccountKey, reply: Reply<Option<(OpId, DraftWrite)>> },
+    DraftResult { op_id: OpId, result: drafts::Outcome, now: i64, reply: Reply<()> },
     WakeDue { now: i64, reply: Reply<usize> },
     TakeDue { account: AccountKey, now: i64, reply: Reply<Vec<DueOp>> },
     Complete { op_id: OpId, outcome: OpOutcome, now: i64, reply: Reply<()> },
@@ -175,6 +188,10 @@ impl Store {
             conn.execute_batch("ALTER TABLE message ADD COLUMN failed_sender_domain TEXT")?;
         }
         backfill_virtual_labels(&mut conn)?;
+        conn.execute(
+            "UPDATE pending_op SET state=?1, attempts=attempts+1 WHERE thread_key IS NULL AND state=?2",
+            params![QUEUED, IN_FLIGHT],
+        )?;
         let (tx, rx) = mpsc::channel();
         let (events, events_rx) = mpsc::channel();
         let join = thread::Builder::new()
@@ -291,6 +308,11 @@ impl Writer {
                 drop(reply.send(self.intent(account, thread, intent, now)));
             }
             StoreMsg::Undo { op_id, reply } => drop(reply.send(self.undo(op_id))),
+            StoreMsg::Transfer { draft, reply } => drop(reply.send(self.transfer(&draft))),
+            StoreMsg::TakeDraft { account, reply } => drop(reply.send(self.take_draft(account))),
+            StoreMsg::DraftResult { op_id, result, now, reply } => {
+                drop(reply.send(self.draft_result(op_id, result, now)));
+            }
             StoreMsg::WakeDue { now, reply } => drop(reply.send(self.wake_due(now))),
             StoreMsg::TakeDue { account, now, reply } => drop(reply.send(self.take_due(account, now))),
             StoreMsg::Complete { op_id, outcome, now, reply } => {
@@ -437,7 +459,7 @@ impl Writer {
     }
 
     fn undo(&mut self, op_id: OpId) -> Result<Option<OpId>> {
-        let op: Option<(i64, i64, String, i64)> = self
+        let op: Option<(i64, Option<i64>, String, i64)> = self
             .conn
             .query_row(
                 "SELECT account_key, thread_key, payload, state FROM pending_op WHERE op_id = ?1",
@@ -448,6 +470,7 @@ impl Writer {
         let Some((account, thread, payload, state)) = op else {
             return Err(StoreError::UnknownOp(op_id));
         };
+        let Some(thread) = thread else { return self.undo_transfer(op_id, state) };
         self.write(|tx, touched| {
             touched.insert(ThreadKey(thread));
             let cause = Cause::Undo { op_id };

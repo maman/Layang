@@ -8,11 +8,106 @@ use engine::model::{
     AccountKey, DueOp, HistoryChange, HistoryId, INBOX, Intent, LabelChange, Labels, MessageMeta, OpId, OpOutcome,
     StoreEvent, SyncBatch, ThreadKey, View,
 };
-use engine::store::{Reader, Store, StoreError};
+use engine::store::{DraftTransfer, DraftWrite, Reader, Store, StoreError};
 use engine::sync::{ApiError, Filter, Request, SyncError, incremental};
 use serde_json::{Value, json};
 
 const A: AccountKey = AccountKey(1);
+
+#[test]
+fn draft_transfer_checkpoints_the_copy_before_delete_and_undo_restores_original_mime() {
+    let mut db = Db::new("draft-transfer");
+    let b = AccountKey(2);
+    db.store().add_account(b).unwrap();
+    let original = b"From: personal\r\n\r\nHello\r\nPersonal signature".to_vec();
+    let replacement = b"From: work\r\n\r\nHello\r\nWork signature".to_vec();
+    let mut gmail = BTreeMap::from([((A, "old".to_owned()), original.clone())]);
+    let op = db
+        .store()
+        .transfer_draft(DraftTransfer {
+            source: A,
+            source_id: "old".into(),
+            destination: b,
+            original: original.clone(),
+            replacement: replacement.clone(),
+        })
+        .unwrap();
+    let dispatch = |db: &Db, account, gmail: &mut BTreeMap<(AccountKey, String), Vec<u8>>| {
+        db.store()
+            .dispatch_draft(account, 500, |write| match write {
+                DraftWrite::Create { raw } => {
+                    let id = if account == A { "restored" } else { "copy" }.to_owned();
+                    assert!(gmail.insert((account, id.clone()), raw).is_none());
+                    Ok(id)
+                }
+                DraftWrite::Delete { id } => {
+                    assert!(gmail.remove(&(account, id)).is_some());
+                    Ok(String::new())
+                }
+                DraftWrite::FindCreated { .. } => Err(ApiError::Permanent(400)),
+            })
+            .unwrap()
+    };
+    assert_eq!(dispatch(&db, A, &mut gmail), None);
+    assert_eq!(dispatch(&db, b, &mut gmail), Some(op));
+    assert_eq!(gmail.len(), 2);
+    db.store = None;
+    db.store = Some(Store::open(&db.dir.join("mail.db"), || {}).unwrap().0);
+    assert_eq!(dispatch(&db, b, &mut gmail), None);
+    assert_eq!(dispatch(&db, A, &mut gmail), Some(op));
+    assert_eq!(gmail, BTreeMap::from([((b, "copy".into()), replacement)]));
+    assert_eq!(db.store().undo(op).unwrap(), Some(op));
+    assert_eq!(dispatch(&db, b, &mut gmail), None);
+    assert_eq!(dispatch(&db, A, &mut gmail), Some(op));
+    assert_eq!(gmail.len(), 2);
+    assert_eq!(dispatch(&db, b, &mut gmail), Some(op));
+    assert_eq!(gmail, BTreeMap::from([((A, "restored".into()), original)]));
+    assert_eq!(db.reader.pending_ops(A).unwrap() + db.reader.pending_ops(b).unwrap(), 0);
+}
+
+#[test]
+fn undo_waits_for_uncertain_draft_writes_before_removing_the_copy() {
+    let db = Db::new("draft-lost-response");
+    let s = db.store();
+    let b = AccountKey(2);
+    let op = s
+        .transfer_draft(DraftTransfer {
+            source: A,
+            source_id: "old".into(),
+            destination: b,
+            original: vec![1],
+            replacement: vec![2],
+        })
+        .unwrap();
+    assert!(s.dispatch_draft(b, 1, |_| Err(ApiError::Transient)).is_err());
+    assert_eq!(s.dispatch_draft(A, 2, |_| Err(ApiError::Auth)).unwrap(), None);
+    s.dispatch_draft(b, 3, |write| {
+        assert!(matches!(write, DraftWrite::FindCreated { raw } if raw == [2]));
+        Ok("copy".into())
+    })
+    .unwrap();
+    assert!(s.dispatch_draft(A, 4, |_| Err(ApiError::Transient)).is_err());
+    assert_eq!(s.undo(op).unwrap(), Some(op));
+    assert_eq!(s.dispatch_draft(b, 5, |_| Err(ApiError::Auth)).unwrap(), None);
+    s.dispatch_draft(A, 6, |write| {
+        assert!(matches!(write, DraftWrite::Delete { id } if id == "old"));
+        Err(ApiError::NotFound)
+    })
+    .unwrap();
+    s.dispatch_draft(A, 7, |write| {
+        assert!(matches!(write, DraftWrite::Create { raw } if raw == [1]));
+        Ok("restored".into())
+    })
+    .unwrap();
+    assert_eq!(
+        s.dispatch_draft(b, 8, |write| {
+            assert!(matches!(write, DraftWrite::Delete { id } if id == "copy"));
+            Ok(String::new())
+        })
+        .unwrap(),
+        Some(op)
+    );
+}
 
 struct Db {
     dir: PathBuf,
