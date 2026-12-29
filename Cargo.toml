@@ -26,6 +26,11 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "time"] }
+keyring-core = "1.1"
+zbus-secret-service-keyring-store = { version = "2.1", default-features = false, features = ["crypto-rust", "rt-default"] }
+apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
+windows-native-keyring-store = "1.1"
+zstd = { version = "0.14", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

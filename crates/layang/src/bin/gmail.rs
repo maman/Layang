@@ -1,23 +1,26 @@
-//! Development harness for real Gmail: `gmail check`, `gmail signin`, then `gmail sync [THREADS]`.
+//! Development harness for real Gmail.
 //!
-//! State lives in `$XDG_DATA_HOME/layang-dev` (default `~/.local/share/layang-dev`): the
-//! consent URL while signing in, the refresh token (mode 0600; the app will use the Secret
-//! Service instead), and `mail.db`. The OAuth client is compiled in from
-//! `LAYANG_GOOGLE_CLIENT_ID` and `LAYANG_GOOGLE_CLIENT_SECRET`.
+//! `gmail check`, `gmail signin`, then `gmail sync [THREADS]`, `gmail resync`,
+//! `gmail backfill [STEPS]`, `gmail bodies [N] [LABEL]`, `gmail search QUERY…`, and `gmail star-test`.
+//! The refresh token lives in the platform credential store; `$XDG_DATA_HOME/layang-dev`
+//! (default `~/.local/share/layang-dev`) holds only the account's Google `sub`, `mail.db`,
+//! and the consent URL while signing in. Nothing here prints mail content.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use engine::http::Http;
-use engine::model::{AccountKey, INBOX, View};
+use engine::model::{AccountKey, INBOX, Intent, StoreEvent, ThreadKey, View};
 use engine::oauth::{self, AccessToken, OAuthClient};
 use engine::quota::{Priority, TokenBucket};
 use engine::store::{Reader, Store};
-use engine::sync::{self, ApiError, GMAIL_BASE, Request, SyncError};
+use engine::sync::{self, ApiError, Backfill, GMAIL_BASE, Request, SyncError};
+use engine::vault::Vault;
 use layang::engine_heap::{self, EngineAlloc, live_bytes, peak_bytes, reset_peak};
 
 #[global_allocator]
@@ -28,11 +31,21 @@ const ACCOUNT: AccountKey = AccountKey(1);
 fn main() -> ExitCode {
     engine_heap::tag_thread();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let num = |i: usize, default: usize| args.get(i).and_then(|n| n.parse().ok()).unwrap_or(default);
     let result = match args.first().map(String::as_str) {
-        Some("signin") => signin(),
         Some("check") => check(),
-        Some("sync") => sync(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(50)),
-        _ => Err("usage: gmail check | gmail signin | gmail sync [THREADS]".to_owned()),
+        Some("signin") => signin(),
+        Some("sync") => Session::open().and_then(|mut s| s.sync(u32::try_from(num(1, 50)).unwrap_or(50))),
+        Some("resync") => Session::open().and_then(|mut s| s.resync()),
+        Some("backfill") => Session::open().and_then(|mut s| s.backfill(num(1, 3))),
+        Some("bodies") => {
+            Session::open().and_then(|mut s| s.bodies(num(1, 20), args.get(2).map_or(INBOX, String::as_str)))
+        }
+        Some("search") if args.len() > 1 => Session::open().and_then(|mut s| s.search(&args[1..].join(" "))),
+        Some("star-test") => Session::open().and_then(|mut s| s.star_test()),
+        _ => Err("usage: gmail check | signin | sync [THREADS] | resync | backfill [STEPS] | bodies [N] [LABEL] | \
+                  search QUERY | star-test"
+            .to_owned()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -82,10 +95,18 @@ fn mask(email: &str) -> String {
     }
 }
 
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
 /// Checks HTTPS and the compiled-in client without signing in: Google answers a bad refresh
 /// token with `invalid_grant` when it accepts the client, and `invalid_client` when it doesn't.
 fn check() -> Result<(), String> {
-    let http = Http::new().map_err(|e| e.to_string())?;
+    let http = Http::new().map_err(err)?;
     match oauth::refresh(&http, &client()?, "not-a-refresh-token") {
         Err(oauth::OAuthError::Rejected(e)) if e == "invalid_grant" => {
             println!("token endpoint reached over HTTPS; client accepted (invalid_grant for a bad token)");
@@ -99,87 +120,344 @@ fn check() -> Result<(), String> {
 fn signin() -> Result<(), String> {
     let client = client()?;
     let dir = state_dir()?;
-    let http = Http::new().map_err(|e| e.to_string())?;
-    let auth = oauth::begin(&client).map_err(|e| e.to_string())?;
+    let vault = Vault::open().map_err(err)?;
+    let http = Http::new().map_err(err)?;
+    let auth = oauth::begin(&client).map_err(err)?;
     let url_file = dir.join("auth-url");
     write_private(&url_file, &auth.url)?;
     println!("open the URL in {} in a browser on this machine; waiting up to 15 minutes", url_file.display());
     let result = auth.finish(&http, &client, Duration::from_mins(15));
     let _ = fs::remove_file(&url_file);
-    let signed_in = result.map_err(|e| e.to_string())?;
-    write_private(&dir.join("refresh-token"), &signed_in.refresh_token)?;
-    println!("signed in as {} (sub {} digits)", mask(&signed_in.email), signed_in.sub.len());
+    let signed_in = result.map_err(err)?;
+    vault.save(&signed_in.sub, &signed_in.refresh_token).map_err(err)?;
+    fs::write(dir.join("account"), &signed_in.sub).map_err(err)?;
+    println!("signed in as {}; refresh token saved in the credential store", mask(&signed_in.email));
     Ok(())
 }
 
-fn sync(threads: u32) -> Result<(), String> {
-    let client = client()?;
-    let dir = state_dir()?;
-    let refresh_token =
-        fs::read_to_string(dir.join("refresh-token")).map_err(|_| "not signed in; run `gmail signin`")?;
-    let http = Http::new().map_err(|e| e.to_string())?;
-    let mut access: AccessToken = oauth::refresh(&http, &client, refresh_token.trim()).map_err(|e| e.to_string())?;
+/// Moves a refresh token saved by the first prototype, as a 0600 file, into the credential
+/// store under the account's `sub`, then deletes the file.
+fn migrate_token_file(dir: &std::path::Path, client: &OAuthClient, vault: &Vault) -> Result<(), String> {
+    #[derive(serde::Deserialize)]
+    struct UserInfo {
+        sub: String,
+    }
+    let file = dir.join("refresh-token");
+    let Ok(token) = fs::read_to_string(&file) else { return Ok(()) };
+    let http = Http::new().map_err(err)?;
+    let access = oauth::refresh(&http, client, token.trim()).map_err(err)?;
+    let body = http
+        .get("https://openidconnect.googleapis.com/v1/userinfo", &access.token)
+        .and_then(engine::http::Response::ok);
+    let info: UserInfo = serde_json::from_str(&body.map_err(err)?).map_err(err)?;
+    vault.save(&info.sub, token.trim()).map_err(err)?;
+    fs::write(dir.join("account"), &info.sub).map_err(err)?;
+    fs::remove_file(&file).map_err(err)?;
+    println!("moved the refresh token from its file into the credential store");
+    Ok(())
+}
 
-    let db = dir.join("mail.db");
-    let (store, events) = Store::open(&db, engine_heap::tag_thread).map_err(|e| e.to_string())?;
-    store.add_account(ACCOUNT).map_err(|e| e.to_string())?;
-    let reader = Reader::open(&db).map_err(|e| e.to_string())?;
+/// The signed-in Gmail connection: HTTP client, tokens, and quota bucket.
+struct Gmail {
+    client: OAuthClient,
+    http: Http,
+    refresh_token: String,
+    access: AccessToken,
+    bucket: TokenBucket,
+    started: Instant,
+    priority: Priority,
+    calls: u32,
+}
 
-    let start = Instant::now();
-    let mut bucket = TokenBucket::full(0);
-    let mut calls = 0u32;
-    let mut fetch = |req: &Request| -> Result<String, ApiError> {
-        let now = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        while let Err(wait_ms) = bucket.try_take(req.cost(), Priority::Incremental, now()) {
-            std::thread::sleep(Duration::from_millis(wait_ms));
+impl Gmail {
+    /// One Gmail call: waits for quota, refreshes the access token once on 401.
+    fn fetch(&mut self, req: &Request) -> Result<String, ApiError> {
+        loop {
+            let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            match self.bucket.try_take(req.cost(), self.priority, now) {
+                Ok(()) => break,
+                Err(wait_ms) => std::thread::sleep(Duration::from_millis(wait_ms)),
+            }
         }
-        calls += 1;
+        self.calls += 1;
         let url = format!("{GMAIL_BASE}{}", req.path());
-        let res = http.get(&url, &access.token)?;
+        let send = |http: &Http, token: &str| match req.body() {
+            Some(json) => http.post_json(&url, token, json),
+            None => http.get(&url, token),
+        };
+        let res = send(&self.http, &self.access.token)?;
+        if std::env::var_os("LAYANG_DEV_TRACE").is_some() {
+            eprintln!("  {} -> {} ({} bytes)", req.path(), res.status, res.body.len());
+        }
         if res.status != 401 {
             return res.ok();
         }
-        // The access token expired or was revoked: refresh once and retry.
-        access = oauth::refresh(&http, &client, refresh_token.trim()).map_err(|_| ApiError::Auth)?;
-        http.get(&url, &access.token)?.ok()
-    };
-    let mut emit = |batch| store.apply_sync(batch);
-
-    reset_peak();
-    let base = live_bytes();
-    let cursor = reader.history_cursor(ACCOUNT).map_err(|e| e.to_string())?;
-    let cursor = if let Some(cursor) = cursor {
-        cursor
-    } else {
-        let t = Instant::now();
-        let (cursor, units) = sync::bootstrap(ACCOUNT, threads, &mut fetch, &mut emit).map_err(|e| e.to_string())?;
-        println!("bootstrap: {threads} Inbox threads requested, {units} units, {:.2} s", t.elapsed().as_secs_f64());
-        cursor
-    };
-    let t = Instant::now();
-    match sync::incremental(ACCOUNT, cursor, &mut fetch, &mut emit) {
-        Ok((new, units)) => println!(
-            "incremental: cursor advanced by {}, {units} units, {:.2} s",
-            new.0.saturating_sub(cursor.0),
-            t.elapsed().as_secs_f64()
-        ),
-        Err(SyncError::CursorExpired) => println!("incremental: cursor expired; a resync is needed (not built yet)"),
-        Err(e) => return Err(e.to_string()),
+        self.access = oauth::refresh(&self.http, &self.client, &self.refresh_token).map_err(|_| ApiError::Auth)?;
+        send(&self.http, &self.access.token)?.ok()
     }
-    let changes = events.try_iter().count();
+}
 
-    let inbox = reader.count(ACCOUNT, View::Inbox).map_err(|e| e.to_string())?;
-    let primary = reader.count(ACCOUNT, View::Primary).map_err(|e| e.to_string())?;
-    let t = Instant::now();
-    let page = reader.page(ACCOUNT, INBOX, None, 1_000).map_err(|e| e.to_string())?;
-    let page_ms = t.elapsed().as_secs_f64() * 1e3;
-    let newest_first = page.windows(2).all(|w| (w[0].time, w[0].thread.0) >= (w[1].time, w[1].thread.0));
-    println!("calls: {calls}; count events: {changes}");
-    println!(
-        "cached Inbox: {} threads, {} unread; Primary: {} threads, {} unread",
-        inbox.threads, inbox.unread, primary.threads, primary.unread
-    );
-    println!("first page: {} rows in {page_ms:.2} ms, newest first: {newest_first}", page.len());
-    println!("engine heap peak: {} KB", peak_bytes().saturating_sub(base) / 1024);
-    Ok(())
+/// One signed-in account: its Gmail connection and the store.
+struct Session {
+    gmail: Gmail,
+    store: Store,
+    events: Receiver<StoreEvent>,
+    reader: Reader,
+}
+
+impl Session {
+    fn open() -> Result<Session, String> {
+        let client = client()?;
+        let dir = state_dir()?;
+        let vault = Vault::open().map_err(err)?;
+        migrate_token_file(&dir, &client, &vault)?;
+        let sub = fs::read_to_string(dir.join("account")).map_err(|_| "not signed in; run `gmail signin`")?;
+        let refresh_token = vault.load(sub.trim()).map_err(err)?.ok_or("no token in the credential store; sign in")?;
+        let http = Http::new().map_err(err)?;
+        let access = oauth::refresh(&http, &client, &refresh_token).map_err(err)?;
+        let db = dir.join("mail.db");
+        let (store, events) = Store::open(&db, engine_heap::tag_thread).map_err(err)?;
+        store.add_account(ACCOUNT).map_err(err)?;
+        let reader = Reader::open(&db).map_err(err)?;
+        let gmail = Gmail {
+            client,
+            http,
+            refresh_token,
+            access,
+            bucket: TokenBucket::full(0),
+            started: Instant::now(),
+            priority: Priority::Incremental,
+            calls: 0,
+        };
+        Ok(Session { gmail, store, events, reader })
+    }
+
+    fn sync(&mut self, threads: u32) -> Result<(), String> {
+        let store = &self.store;
+        let mut emit = |batch| store.apply_sync(batch);
+        let before = self.gmail.calls;
+        reset_peak();
+        let base = live_bytes();
+        let cursor = self.reader.history_cursor(ACCOUNT).map_err(err)?;
+        let cursor = if let Some(cursor) = cursor {
+            cursor
+        } else {
+            let t = Instant::now();
+            let (cursor, units) =
+                sync::bootstrap(ACCOUNT, threads, &mut |r| self.gmail.fetch(r), &mut emit).map_err(err)?;
+            println!("bootstrap: {units} units, {:.2} s", t.elapsed().as_secs_f64());
+            cursor
+        };
+        let t = Instant::now();
+        match sync::incremental(ACCOUNT, cursor, &mut |r| self.gmail.fetch(r), &mut emit) {
+            Ok((new, units)) => println!(
+                "incremental: cursor advanced by {}, {units} units, {:.2} s",
+                new.0.saturating_sub(cursor.0),
+                t.elapsed().as_secs_f64()
+            ),
+            Err(SyncError::CursorExpired) => {
+                println!("incremental: cursor expired, resyncing");
+                return self.resync();
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+        self.flush_ops()?;
+        println!(
+            "calls: {}; engine heap peak: {} KB",
+            self.gmail.calls - before,
+            peak_bytes().saturating_sub(base) / 1024
+        );
+        self.report()
+    }
+
+    fn resync(&mut self) -> Result<(), String> {
+        let store = &self.store;
+        let local = self.reader.server_labels(ACCOUNT).map_err(err)?;
+        let cached = local.len();
+        let t = Instant::now();
+        let (_, units) =
+            sync::resync(ACCOUNT, local, &mut |r| self.gmail.fetch(r), &mut |b| store.apply_sync(b)).map_err(err)?;
+        let after = self.reader.server_labels(ACCOUNT).map_err(err)?.len();
+        println!(
+            "resync: {cached} cached messages checked, {after} after, {units} units, {:.2} s",
+            t.elapsed().as_secs_f64()
+        );
+        self.report()
+    }
+
+    fn backfill(&mut self, steps: usize) -> Result<(), String> {
+        let key = format!("backfill/{}", ACCOUNT.0);
+        let mut state = Backfill::decode(&self.reader.setting(&key).map_err(err)?.unwrap_or_default());
+        self.gmail.priority = Priority::Backfill;
+        for _ in 0..steps {
+            if state == Backfill::Done {
+                break;
+            }
+            let t = Instant::now();
+            let store = &self.store;
+            let reader = &self.reader;
+            let known = |id: &str| reader.thread_key(ACCOUNT, id).ok().flatten().is_some();
+            let (next, units) =
+                sync::backfill_step(ACCOUNT, &state, 50, known, &mut |r| self.gmail.fetch(r), &mut |b| {
+                    store.apply_sync(b)
+                })
+                .map_err(err)?;
+            if matches!(state, Backfill::Inbox { .. }) && matches!(next, Backfill::Recent { .. }) {
+                self.store.mark_complete(ACCOUNT).map_err(err)?;
+                println!("backfill: Inbox complete; counts are exact");
+            }
+            self.store.set_setting(&key, &next.encode()).map_err(err)?;
+            let cached = self.reader.server_labels(ACCOUNT).map_err(err)?.len();
+            println!(
+                "backfill step: {units} units, {:.2} s, {cached} messages cached, next stage {}",
+                t.elapsed().as_secs_f64(),
+                next.encode().split(' ').next().unwrap_or("")
+            );
+            state = next;
+        }
+        self.report()
+    }
+
+    fn bodies(&mut self, n: usize, label: &str) -> Result<(), String> {
+        let ids = self.reader.missing_bodies(ACCOUNT, label, n).map_err(err)?;
+        let t = Instant::now();
+        let mut units = 0;
+        let mut rows = Vec::new();
+        reset_peak();
+        let base = live_bytes();
+        for id in &ids {
+            rows.push(sync::fetch_body(id, &mut |r| self.gmail.fetch(r), &mut units).map_err(err)?);
+        }
+        let fetch_s = t.elapsed().as_secs_f64();
+        let html = rows.iter().filter(|r| r.html_z.is_some()).count();
+        let zipped: usize = rows.iter().map(|r| r.html_z.as_ref().map_or(0, Vec::len) + r.text_z.len()).sum();
+        let attachments: usize = rows.iter().map(|r| r.attachments.len()).sum();
+        let t = Instant::now();
+        self.store.store_bodies(ACCOUNT, rows, now_ms()).map_err(err)?;
+        let store_ms = t.elapsed().as_secs_f64() * 1e3;
+        let mut read_back = 0;
+        for id in &ids {
+            if let Some((h, text)) = self.reader.body(ACCOUNT, id).map_err(err)? {
+                read_back += usize::from(!text.is_empty() || h.is_some());
+            }
+        }
+        println!(
+            "bodies: {} fetched ({html} with HTML, {attachments} attachments), {units} units, {fetch_s:.2} s; \
+             {zipped} bytes compressed, stored in {store_ms:.1} ms, {read_back} read back; heap peak {} KB",
+            ids.len(),
+            peak_bytes().saturating_sub(base) / 1024
+        );
+        Ok(())
+    }
+
+    fn search(&mut self, query: &str) -> Result<(), String> {
+        let t = Instant::now();
+        let local = self.reader.search(&[ACCOUNT], query, 50).map_err(err)?;
+        let local_ms = t.elapsed().as_secs_f64() * 1e3;
+        match &local {
+            Some(rows) => println!("local: {} threads in {local_ms:.2} ms", rows.len()),
+            None => println!("local: query needs the server"),
+        }
+        let store = &self.store;
+        let reader = &self.reader;
+        let known = |id: &str| reader.has_message(ACCOUNT, id).unwrap_or(false);
+        let t = Instant::now();
+        let (ids, units) =
+            sync::server_search(ACCOUNT, query, 20, known, &mut |r| self.gmail.fetch(r), &mut |b| store.apply_sync(b))
+                .map_err(err)?;
+        let server = self.reader.rows_for_messages(ACCOUNT, &ids).map_err(err)?;
+        let mut merged: Vec<ThreadKey> = local.unwrap_or_default().iter().map(|r| r.thread).collect();
+        let added = server.iter().filter(|r| !merged.contains(&r.thread)).count();
+        merged.extend(server.iter().map(|r| r.thread));
+        merged.dedup();
+        println!(
+            "server: {} messages in {} threads, {added} threads not in the local results, {units} units, {:.2} s",
+            ids.len(),
+            server.len(),
+            t.elapsed().as_secs_f64()
+        );
+        Ok(())
+    }
+
+    /// Sends every due op once and records the outcome.
+    fn flush_ops(&mut self) -> Result<usize, String> {
+        let due = self.store.take_due(ACCOUNT, now_ms()).map_err(err)?;
+        for op in &due {
+            let outcome = sync::dispatch(op, op.attempts, now_ms(), &mut |r| self.gmail.fetch(r));
+            self.store.complete(op.op_id, outcome, now_ms()).map_err(err)?;
+            println!("  sent op {}: {outcome:?}", op.op_id.0);
+        }
+        Ok(due.len())
+    }
+
+    /// Whether the newest Inbox thread is starred, from the visible labels.
+    fn starred(&self, thread: ThreadKey) -> Result<bool, String> {
+        let rows = self.reader.search(&[ACCOUNT], "is:starred in:inbox", 500).map_err(err)?.unwrap_or_default();
+        Ok(rows.iter().any(|r| r.thread == thread))
+    }
+
+    /// Stars and unstars the newest Inbox thread through the journal, covering a sent op,
+    /// undo of a queued op, undo of a sent op, and the history echo. Ends as it started.
+    fn star_test(&mut self) -> Result<(), String> {
+        let row = self.reader.page(ACCOUNT, INBOX, None, 1).map_err(err)?.into_iter().next().ok_or("Inbox is empty")?;
+        let t = row.thread;
+        let was = self.starred(t)?;
+        let (on, off) = if was { (Intent::Unstar, Intent::Star) } else { (Intent::Star, Intent::Unstar) };
+        let wait = || std::thread::sleep(Duration::from_millis(300));
+        println!("newest Inbox thread starred: {was}");
+
+        let op = self.store.intent(ACCOUNT, t, on.clone(), now_ms()).map_err(err)?.ok_or("no op")?;
+        println!("1. {on:?} journaled as op {}; visible now: {}", op.0, self.starred(t)?);
+        wait();
+        self.flush_ops()?;
+        self.sync(50)?;
+        println!("   after the history echo: {}", self.starred(t)?);
+
+        let op = self.store.intent(ACCOUNT, t, off.clone(), now_ms()).map_err(err)?.ok_or("no op")?;
+        let inverse = self.store.undo(op).map_err(err)?;
+        println!("2. {off:?} undone while queued: inverse op {inverse:?}, pending {}", self.pending()?);
+
+        let op = self.store.intent(ACCOUNT, t, on.clone(), now_ms()).map_err(err)?;
+        let _ = op; // Already in that state on Gmail: a no-op modify.
+        wait();
+        self.flush_ops()?;
+        let op = self.store.intent(ACCOUNT, t, off.clone(), now_ms()).map_err(err)?.ok_or("no op")?;
+        wait();
+        self.flush_ops()?;
+        let inverse = self.store.undo(op).map_err(err)?.ok_or("expected an inverse op")?;
+        println!("3. {off:?} sent, then undone: inverse op {} queued", inverse.0);
+        wait();
+        self.flush_ops()?;
+        let op = self.store.intent(ACCOUNT, t, off.clone(), now_ms()).map_err(err)?;
+        let _ = op;
+        wait();
+        self.flush_ops()?;
+        self.sync(50)?;
+        let now = self.starred(t)?;
+        println!("4. back to the start: starred {now} (was {was}); pending {}", self.pending()?);
+        if now == was { Ok(()) } else { Err("the thread did not return to its starting state".into()) }
+    }
+
+    fn pending(&self) -> Result<i64, String> {
+        self.reader.pending_ops(ACCOUNT).map_err(err)
+    }
+
+    fn report(&self) -> Result<(), String> {
+        let changes = self.events.try_iter().count();
+        let inbox = self.reader.count(ACCOUNT, View::Inbox).map_err(err)?;
+        let primary = self.reader.count(ACCOUNT, View::Primary).map_err(err)?;
+        let t = Instant::now();
+        let page = self.reader.page(ACCOUNT, INBOX, None, 1_000).map_err(err)?;
+        println!(
+            "cached Inbox: {} threads, {} unread (complete: {}); Primary: {} threads; first page {} rows in {:.2} ms; \
+             {changes} count events",
+            inbox.threads,
+            inbox.unread,
+            inbox.complete,
+            primary.threads,
+            page.len(),
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(())
+    }
 }

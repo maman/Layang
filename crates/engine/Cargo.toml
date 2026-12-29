@@ -19,6 +19,19 @@ hyper-util.workspace = true
 rustls.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+ammonia.workspace = true
+keyring-core.workspace = true
+zstd.workspace = true
+
+# One credential store per platform behind keyring-core's Entry API.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus-secret-service-keyring-store.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store.workspace = true
 
 [lints]
 workspace = true

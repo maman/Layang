@@ -143,12 +143,38 @@ pub enum HistoryChange {
     },
 }
 
-/// Changes the store applies in one transaction, with the cursor to store after them.
+/// Changes the store applies in one transaction, with the cursor to store after them,
+/// or `None` to keep the stored cursor (resync batches before the last).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncBatch {
     pub account: AccountKey,
     pub changes: Vec<HistoryChange>,
-    pub cursor: HistoryId,
+    pub cursor: Option<HistoryId>,
+}
+
+/// A fetched message body, compressed and ready to store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyRow {
+    pub gm_id: String,
+    /// Sanitized HTML, zstd-compressed.
+    pub html_z: Option<Vec<u8>>,
+    /// Plain text, zstd-compressed.
+    pub text_z: Vec<u8>,
+    /// The text the search index gets for the body column.
+    pub index_text: String,
+    pub attachments: Vec<AttachmentMeta>,
+}
+
+/// An attachment or inline part, without its data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentMeta {
+    pub part_id: String,
+    pub gm_att_id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: i64,
+    /// `Content-ID` without angle brackets, for `cid:` references.
+    pub content_id: Option<String>,
 }
 
 /// A journaled write the dispatcher should send to Gmail now.
@@ -158,6 +184,8 @@ pub struct DueOp {
     pub account: AccountKey,
     pub gm_thread_id: String,
     pub change: LabelChange,
+    /// Earlier failed attempts, for the backoff.
+    pub attempts: u32,
 }
 
 /// What Gmail said about a dispatched op.

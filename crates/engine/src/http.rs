@@ -26,12 +26,13 @@ pub struct Response {
 }
 
 impl Response {
-    /// The body on 2xx, otherwise the failure the caller acts on.
+    /// The body on 2xx, otherwise the failure the caller acts on. Gmail answers some empty
+    /// listings, such as `messages.list` on an empty Trash, with 204 and no body; that reads as `{}`.
     pub fn ok(self) -> Result<String, ApiError> {
-        if (200..300).contains(&self.status) {
-            Ok(self.body)
-        } else {
-            Err(ApiError::from_status(self.status, &self.body))
+        match self.status {
+            204 => Ok("{}".to_owned()),
+            200..300 => Ok(self.body),
+            _ => Err(ApiError::from_status(self.status, &self.body)),
         }
     }
 }
@@ -68,7 +69,12 @@ impl Http {
 
     /// POST of an `application/x-www-form-urlencoded` body.
     pub fn post_form(&self, url: &str, form: String) -> Result<Response, ApiError> {
-        self.send(Method::POST, url, None, Some(form))
+        self.send(Method::POST, url, None, Some(("application/x-www-form-urlencoded", form)))
+    }
+
+    /// POST of a JSON body with a bearer token.
+    pub fn post_json(&self, url: &str, bearer: &str, json: String) -> Result<Response, ApiError> {
+        self.send(Method::POST, url, Some(bearer), Some(("application/json", json)))
     }
 
     fn send(
@@ -76,16 +82,16 @@ impl Http {
         method: Method,
         url: &str,
         bearer: Option<&str>,
-        form: Option<String>,
+        body: Option<(&str, String)>,
     ) -> Result<Response, ApiError> {
         let mut req = Request::builder().method(method).uri(url).header(USER_AGENT, UA).header(ACCEPT_ENCODING, "gzip");
         if let Some(token) = bearer {
             req = req.header(AUTHORIZATION, format!("Bearer {token}"));
         }
-        let body = match form {
-            Some(form) => {
-                req = req.header(CONTENT_TYPE, "application/x-www-form-urlencoded");
-                Full::new(Bytes::from(form))
+        let body = match body {
+            Some((content_type, body)) => {
+                req = req.header(CONTENT_TYPE, content_type);
+                Full::new(Bytes::from(body))
             }
             None => Full::new(Bytes::new()),
         };
@@ -103,5 +109,17 @@ impl Http {
             }
             Ok(Response { status, body })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_204_listing_reads_as_an_empty_object_and_errors_keep_their_meaning() {
+        assert_eq!(Response { status: 204, body: String::new() }.ok(), Ok("{}".to_owned()));
+        assert_eq!(Response { status: 200, body: "{\"a\":1}".into() }.ok(), Ok("{\"a\":1}".to_owned()));
+        assert_eq!(Response { status: 404, body: String::new() }.ok(), Err(ApiError::NotFound));
     }
 }

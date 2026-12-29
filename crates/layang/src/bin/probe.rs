@@ -215,7 +215,7 @@ fn store_run(path: &std::path::Path, messages: usize) -> Result<(), String> {
             // 4 of 5 messages go to account 1.
             let account = if (i / 100) % 5 == 4 { accounts[1] } else { accounts[0] };
             let changes = std::mem::take(&mut batch);
-            store.apply_sync(SyncBatch { account, changes, cursor: HistoryId(i as u64) }).map_err(e)?;
+            store.apply_sync(SyncBatch { account, changes, cursor: Some(HistoryId(i as u64)) }).map_err(e)?;
         }
         while events.try_recv().is_ok() {}
     }

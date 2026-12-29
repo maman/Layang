@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
 use crate::model::{
-    AccountKey, Cause, DueOp, HistoryChange, HistoryId, INBOX, Intent, LabelChange, Labels, MessageMeta, OpId,
+    AccountKey, BodyRow, Cause, DueOp, HistoryChange, HistoryId, INBOX, Intent, LabelChange, Labels, MessageMeta, OpId,
     OpOutcome, PageCursor, StoreEvent, SyncBatch, ThreadKey, ThreadRow, UNREAD, View, ViewCount,
 };
 
@@ -34,10 +34,20 @@ CREATE TABLE IF NOT EXISTS pending_op(op_id INTEGER PRIMARY KEY AUTOINCREMENT, a
 CREATE INDEX IF NOT EXISTS op_due ON pending_op(state, not_before) WHERE state < 2;
 CREATE TABLE IF NOT EXISTS snooze(thread_key INTEGER PRIMARY KEY, account_key INT, wake_ts INT,
   tombstone INT);
+CREATE TABLE IF NOT EXISTS body(msg_key INTEGER PRIMARY KEY, html BLOB, text BLOB, fetched_ts INT);
+CREATE TABLE IF NOT EXISTS attachment(msg_key INT, part_id TEXT, gm_att_id TEXT, name TEXT, mime TEXT,
+  size INT, content_id TEXT, PRIMARY KEY (msg_key, part_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS setting(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
+CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(subject, people, body, content='', contentless_delete=1,
+  tokenize='unicode61 remove_diacritics 2');
 ";
 
 const QUEUED: i64 = 0;
 const IN_FLIGHT: i64 = 1;
+/// Acknowledged by Gmail; kept, outside the replay, so Undo can still queue the inverse.
+const DONE: i64 = 2;
+/// How long an acknowledged op stays undoable, longer than any undo notification.
+const UNDO_WINDOW_MS: i64 = 60_000;
 /// How long the dispatcher waits so ops on one account coalesce.
 const COALESCE_MS: i64 = 250;
 
@@ -46,6 +56,8 @@ pub enum StoreError {
     Sqlite(rusqlite::Error),
     UnknownThread(ThreadKey),
     UnknownOp(OpId),
+    /// A stored body didn't decompress.
+    Corrupt(std::io::Error),
     /// The writer thread has stopped.
     Closed,
 }
@@ -56,6 +68,7 @@ impl fmt::Display for StoreError {
             StoreError::Sqlite(e) => write!(f, "sqlite: {e}"),
             StoreError::UnknownThread(t) => write!(f, "no thread {}", t.0),
             StoreError::UnknownOp(op) => write!(f, "no pending op {}", op.0),
+            StoreError::Corrupt(e) => write!(f, "stored body unreadable: {e}"),
             StoreError::Closed => f.write_str("store thread stopped"),
         }
     }
@@ -79,8 +92,10 @@ enum StoreMsg {
     Intent { account: AccountKey, thread: ThreadKey, intent: Intent, now: i64, reply: Reply<Option<OpId>> },
     Undo { op_id: OpId, reply: Reply<Option<OpId>> },
     TakeDue { account: AccountKey, now: i64, reply: Reply<Vec<DueOp>> },
-    Complete { op_id: OpId, outcome: OpOutcome, reply: Reply<()> },
+    Complete { op_id: OpId, outcome: OpOutcome, now: i64, reply: Reply<()> },
     MarkComplete { account: AccountKey, reply: Reply<()> },
+    Bodies { account: AccountKey, bodies: Vec<BodyRow>, now: i64, reply: Reply<()> },
+    SetSetting { key: String, value: String, reply: Reply<()> },
 }
 
 /// Handle to the store thread. Dropping it stops the thread after queued requests.
@@ -144,13 +159,24 @@ impl Store {
         self.call(|reply| StoreMsg::TakeDue { account, now, reply })
     }
 
-    pub fn complete(&self, op_id: OpId, outcome: OpOutcome) -> Result<()> {
-        self.call(|reply| StoreMsg::Complete { op_id, outcome, reply })
+    /// Records what Gmail said about a dispatched op, at `now` (milliseconds since the epoch).
+    pub fn complete(&self, op_id: OpId, outcome: OpOutcome, now: i64) -> Result<()> {
+        self.call(|reply| StoreMsg::Complete { op_id, outcome, now, reply })
     }
 
     /// Marks an account's views fully cached, so a zero count means empty.
     pub fn mark_complete(&self, account: AccountKey) -> Result<()> {
         self.call(|reply| StoreMsg::MarkComplete { account, reply })
+    }
+
+    /// Stores fetched bodies and indexes their text, in one transaction.
+    pub fn store_bodies(&self, account: AccountKey, bodies: Vec<BodyRow>, now: i64) -> Result<()> {
+        self.call(|reply| StoreMsg::Bodies { account, bodies, now, reply })
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let (key, value) = (key.to_owned(), value.to_owned());
+        self.call(|reply| StoreMsg::SetSetting { key, value, reply })
     }
 }
 
@@ -201,8 +227,14 @@ impl Writer {
             }
             StoreMsg::Undo { op_id, reply } => drop(reply.send(self.undo(op_id))),
             StoreMsg::TakeDue { account, now, reply } => drop(reply.send(self.take_due(account, now))),
-            StoreMsg::Complete { op_id, outcome, reply } => drop(reply.send(self.complete(op_id, outcome))),
+            StoreMsg::Complete { op_id, outcome, now, reply } => {
+                drop(reply.send(self.complete(op_id, outcome, now)));
+            }
             StoreMsg::MarkComplete { account, reply } => drop(reply.send(self.mark_complete(account))),
+            StoreMsg::Bodies { account, bodies, now, reply } => {
+                drop(reply.send(self.store_bodies(account, &bodies, now)));
+            }
+            StoreMsg::SetSetting { key, value, reply } => drop(reply.send(self.set_setting(&key, &value))),
         }
     }
 
@@ -260,11 +292,11 @@ impl Writer {
                         touched.insert(upsert_message(tx, account, meta)?);
                     }
                     HistoryChange::Deleted { gm_id } => {
-                        if let Some((_, thread, _)) = find_message(tx, account, gm_id)? {
-                            tx.execute(
-                                "DELETE FROM message WHERE account_key = ?1 AND gm_id = ?2",
-                                params![account.0, gm_id],
-                            )?;
+                        if let Some((msg_key, thread, _)) = find_message(tx, account, gm_id)? {
+                            for table in ["message", "body", "attachment", "fts"] {
+                                let key = if table == "fts" { "rowid" } else { "msg_key" };
+                                tx.execute(&format!("DELETE FROM {table} WHERE {key} = ?1"), [msg_key])?;
+                            }
                             touched.insert(thread);
                         }
                     }
@@ -285,10 +317,12 @@ impl Writer {
                     }
                 }
             }
-            tx.execute(
-                "INSERT OR REPLACE INTO history_cursor VALUES (?1, ?2)",
-                params![account.0, history_to_sql(batch.cursor)],
-            )?;
+            if let Some(cursor) = batch.cursor {
+                tx.execute(
+                    "INSERT OR REPLACE INTO history_cursor VALUES (?1, ?2)",
+                    params![account.0, history_to_sql(cursor)],
+                )?;
+            }
             Ok(((), Cause::Sync))
         })
     }
@@ -347,7 +381,11 @@ impl Writer {
                 tx.execute("DELETE FROM pending_op WHERE op_id = ?1", [op_id.0])?;
                 return Ok((None, cause));
             }
-            // Already sent: queue the inverse, due at once, behind the in-flight op.
+            // Already acknowledged: drop its record so a second Undo can't queue another inverse.
+            if state == DONE {
+                tx.execute("DELETE FROM pending_op WHERE op_id = ?1", [op_id.0])?;
+            }
+            // Already sent: queue the inverse, due at once, behind any op still in flight.
             tx.execute(
                 "INSERT INTO pending_op (account_key, thread_key, payload, state, not_before, attempts)
                  VALUES (?1, ?2, ?3, ?4, 0, 0)",
@@ -363,7 +401,7 @@ impl Writer {
         {
             // Per-thread FIFO: only the oldest live op of each thread may be sent.
             let mut stmt = tx.prepare(
-                "SELECT p.op_id, t.gm_thread_id, p.payload FROM pending_op p
+                "SELECT p.op_id, t.gm_thread_id, p.payload, p.attempts FROM pending_op p
                  JOIN thread t ON t.thread_key = p.thread_key
                  WHERE p.account_key = ?1 AND p.state = ?2 AND p.not_before <= ?3
                    AND p.op_id = (SELECT MIN(op_id) FROM pending_op q
@@ -371,11 +409,12 @@ impl Writer {
                  ORDER BY p.op_id",
             )?;
             let rows = stmt.query_map(params![account.0, QUEUED, now], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, u32>(3)?))
             })?;
             for row in rows {
-                let (op_id, gm_thread_id, payload) = row?;
-                due.push(DueOp { op_id: OpId(op_id), account, gm_thread_id, change: decode_change(&payload) });
+                let (op_id, gm_thread_id, payload, attempts) = row?;
+                let change = decode_change(&payload);
+                due.push(DueOp { op_id: OpId(op_id), account, gm_thread_id, change, attempts });
             }
         }
         for op in &due {
@@ -385,7 +424,7 @@ impl Writer {
         Ok(due)
     }
 
-    fn complete(&mut self, op_id: OpId, outcome: OpOutcome) -> Result<()> {
+    fn complete(&mut self, op_id: OpId, outcome: OpOutcome, now: i64) -> Result<()> {
         let op: Option<(i64, String)> = self
             .conn
             .query_row("SELECT thread_key, payload FROM pending_op WHERE op_id = ?1", [op_id.0], |r| {
@@ -409,7 +448,14 @@ impl Writer {
                             params![msg_key, encode_labels(&server)],
                         )?;
                     }
-                    tx.execute("DELETE FROM pending_op WHERE op_id = ?1", [op_id.0])?;
+                    tx.execute(
+                        "UPDATE pending_op SET state = ?2, not_before = ?3 WHERE op_id = ?1",
+                        params![op_id.0, DONE, now],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM pending_op WHERE state = ?1 AND not_before < ?2",
+                        params![DONE, now - UNDO_WINDOW_MS],
+                    )?;
                 }
                 OpOutcome::Dropped => {
                     tx.execute("DELETE FROM pending_op WHERE op_id = ?1", [op_id.0])?;
@@ -424,6 +470,46 @@ impl Writer {
             }
             Ok(((), Cause::Sync))
         })
+    }
+
+    fn store_bodies(&mut self, account: AccountKey, bodies: &[BodyRow], now: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for b in bodies {
+            let Some((msg_key, subject, people)) = tx
+                .query_row(
+                    "SELECT msg_key, subject, from_name FROM message WHERE account_key = ?1 AND gm_id = ?2",
+                    params![account.0, b.gm_id],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+                )
+                .optional()?
+            else {
+                continue;
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO body VALUES (?1, ?2, ?3, ?4)",
+                params![msg_key, b.html_z, b.text_z, now],
+            )?;
+            tx.execute("DELETE FROM attachment WHERE msg_key = ?1", [msg_key])?;
+            for a in &b.attachments {
+                tx.execute(
+                    "INSERT OR REPLACE INTO attachment VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![msg_key, a.part_id, a.gm_att_id, a.name, a.mime, a.size, a.content_id],
+                )?;
+            }
+            // A contentless table can't update one column: replace the whole row.
+            tx.execute("DELETE FROM fts WHERE rowid = ?1", [msg_key])?;
+            tx.execute(
+                "INSERT INTO fts (rowid, subject, people, body) VALUES (?1, ?2, ?3, ?4)",
+                params![msg_key, subject, people, b.index_text],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn set_setting(&mut self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO setting VALUES (?1, ?2)", params![key, value])?;
+        Ok(())
     }
 
     fn mark_complete(&mut self, account: AccountKey) -> Result<()> {
@@ -453,12 +539,20 @@ fn upsert_message(tx: &Transaction<'_>, account: AccountKey, m: &MessageMeta) ->
         |r| r.get(0),
     )?;
     let labels = encode_labels(&m.labels);
-    tx.execute(
-        "INSERT INTO message (account_key, gm_id, thread_key, internal_ts, from_name, subject, snippet,
-           labels_server, labels_visible) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
-         ON CONFLICT (account_key, gm_id) DO UPDATE SET labels_server = excluded.labels_server",
-        params![account.0, m.gm_id, thread, m.internal_ts, m.from, m.subject, m.snippet, labels],
-    )?;
+    if let Some((msg_key, _, _)) = find_message(tx, account, &m.gm_id)? {
+        tx.execute("UPDATE message SET labels_server = ?2 WHERE msg_key = ?1", params![msg_key, labels])?;
+    } else {
+        tx.execute(
+            "INSERT INTO message (account_key, gm_id, thread_key, internal_ts, from_name, subject, snippet,
+               labels_server, labels_visible) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            params![account.0, m.gm_id, thread, m.internal_ts, m.from, m.subject, m.snippet, labels],
+        )?;
+        // Subject and people are searchable at once; the body column fills in when the body arrives.
+        tx.execute(
+            "INSERT INTO fts (rowid, subject, people, body) VALUES (?1, ?2, ?3, '')",
+            params![tx.last_insert_rowid(), m.subject, m.from],
+        )?;
+    }
     Ok(ThreadKey(thread))
 }
 
@@ -768,6 +862,115 @@ impl Reader {
             [account.0],
             |r| r.get(0),
         )?)
+    }
+
+    /// Every cached message of an account with its server labels, for a resync.
+    pub fn server_labels(&self, account: AccountKey) -> Result<Vec<(String, Labels)>> {
+        let mut stmt = self.conn.prepare("SELECT gm_id, labels_server FROM message WHERE account_key = ?1")?;
+        let rows = stmt.query_map([account.0], |r| Ok((r.get(0)?, decode_labels(&r.get::<_, String>(1)?))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn has_message(&self, account: AccountKey, gm_id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT 1 FROM message WHERE account_key = ?1 AND gm_id = ?2", params![account.0, gm_id], |_| {
+                Ok(())
+            })
+            .optional()?
+            .is_some())
+    }
+
+    /// Newest messages visible in `label` whose body isn't stored yet, for prefetch.
+    pub fn missing_bodies(&self, account: AccountKey, label: &str, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.gm_id FROM thread_label tl JOIN message m ON m.thread_key = tl.thread_key
+             LEFT JOIN body b ON b.msg_key = m.msg_key
+             WHERE tl.account_key = ?1 AND tl.label_id = ?2 AND b.msg_key IS NULL
+             ORDER BY tl.sort_ts DESC, m.internal_ts DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![account.0, label, i64::try_from(limit).unwrap_or(i64::MAX)], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A stored body: sanitized HTML if the message had any, and its plain text.
+    pub fn body(&self, account: AccountKey, gm_id: &str) -> Result<Option<(Option<String>, String)>> {
+        let row: Option<(Option<Vec<u8>>, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT b.html, b.text FROM body b JOIN message m ON m.msg_key = b.msg_key
+                 WHERE m.account_key = ?1 AND m.gm_id = ?2",
+                params![account.0, gm_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let unzip = |z: &[u8]| zstd::decode_all(z).map(|b| String::from_utf8_lossy(&b).into_owned());
+        Ok(match row {
+            Some((html, text)) => Some((
+                html.map(|h| unzip(&h)).transpose().map_err(StoreError::Corrupt)?,
+                unzip(&text).map_err(StoreError::Corrupt)?,
+            )),
+            None => None,
+        })
+    }
+
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT value FROM setting WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    /// Threads matching a local search, newest first. `None` when the query uses an operator
+    /// only the server understands.
+    pub fn search(&self, accounts: &[AccountKey], query: &str, limit: usize) -> Result<Option<Vec<ThreadRow>>> {
+        let Some(q) = crate::search::parse(query) else {
+            return Ok(None);
+        };
+        let (sql, mut values) = crate::search::to_sql(&q, accounts.len());
+        values.extend(accounts.iter().map(|a| a.0.into()));
+        values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
+            Ok(ThreadRow {
+                time: r.get(0)?,
+                thread: ThreadKey(r.get(1)?),
+                subject: r.get(2)?,
+                participants: r.get(3)?,
+                snippet: r.get(4)?,
+                msg_count: r.get(5)?,
+                unread: r.get(6)?,
+                woken: r.get(7)?,
+            })
+        })?;
+        Ok(Some(rows.collect::<rusqlite::Result<_>>()?))
+    }
+
+    /// Thread rows for messages, newest first, such as server search results.
+    pub fn rows_for_messages(&self, account: AccountKey, gm_ids: &[String]) -> Result<Vec<ThreadRow>> {
+        if gm_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT MAX(m.internal_ts), t.thread_key, t.subject, t.participants, t.snippet, t.msg_count, t.unread,
+                    t.woken
+             FROM message m JOIN thread t ON t.thread_key = m.thread_key
+             WHERE m.account_key = ?1 AND m.gm_id IN ({}) GROUP BY t.thread_key ORDER BY 1 DESC, 2 DESC",
+            (0..gm_ids.len()).map(|i| format!("?{}", i + 2)).collect::<Vec<_>>().join(", ")
+        );
+        let mut values: Vec<rusqlite::types::Value> = vec![account.0.into()];
+        values.extend(gm_ids.iter().map(|g| g.clone().into()));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
+            Ok(ThreadRow {
+                time: r.get(0)?,
+                thread: ThreadKey(r.get(1)?),
+                subject: r.get(2)?,
+                participants: r.get(3)?,
+                snippet: r.get(4)?,
+                msg_count: r.get(5)?,
+                unread: r.get(6)?,
+                woken: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The query plan of the first page query, to check it stays on the covering index.

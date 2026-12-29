@@ -10,6 +10,8 @@ engine.workspace = true
 ammonia.workspace = true
 libmimalloc-sys.workspace = true
 rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 # The workspace lints, except that unsafe is denied rather than forbidden so the
 # allocator wrapper and the SQLite memory counters can allow it item by item.
