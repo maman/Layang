@@ -160,7 +160,7 @@ ListView {
                 spacing: 4
                 Rectangle {
                     visible: cell.unread
-                    color: Kirigami.Theme.highlightColor
+                    color: cell.palette.active.highlight
                     implicitWidth: 8
                     implicitHeight: 8
                     radius: 4

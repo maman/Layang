@@ -67,7 +67,8 @@ Item {
         width: parent.width - 40
         visible: !reader.row
         icon.name: "mail-message"
-        text: qsTr("Select a conversation")
+        text: qsTr("No conversation selected")
+        explanation: qsTr("Select a conversation in the list to read it here.")
     }
 
     ColumnLayout {
@@ -168,7 +169,17 @@ Item {
                         }
                         QQC.Label {
                             Layout.rightMargin: 13
-                            text: Qt.formatDateTime(new Date(header.modelData.time), "d MMM HH:mm")
+                            text: {
+                                const date = new Date(header.modelData.time)
+                                const today = new Date()
+                                if (date.toDateString() === today.toDateString())
+                                    return qsTr("Today %1").arg(Qt.formatTime(date, "HH:mm"))
+                                today.setHours(0, 0, 0, 0)
+                                const weekStart = new Date(today)
+                                weekStart.setDate(today.getDate() - 6)
+                                return Qt.formatDateTime(date, date >= weekStart && date < today
+                                    ? "dddd HH:mm" : "d MMM HH:mm")
+                            }
                             color: reader.secondary
                             font.pixelSize: 12
                         }
@@ -183,8 +194,8 @@ Item {
                 anchors.margins: 8
                 QQC.Label {
                     anchors.centerIn: parent
-                    visible: !browser.visible
-                    text: reader.failed ? qsTr("Could not load this message") : qsTr("Loading…")
+                    visible: reader.failed
+                    text: qsTr("Could not load this message")
                     color: reader.secondary
                 }
                 WebEngineView {
