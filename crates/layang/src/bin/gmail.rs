@@ -1,6 +1,6 @@
 //! Development harness for real Gmail.
 //!
-//! `gmail check`, `gmail signin`, then `gmail sync [THREADS]`, `gmail resync`,
+//! `gmail check`, `gmail signin`, then `gmail sync [THREADS]`, `gmail watch` (Linux), `gmail resync`,
 //! `gmail backfill [STEPS]`, `gmail bodies [N] [LABEL]`, `gmail search QUERY…`, and `gmail star-test`.
 //! The refresh token lives in the platform credential store; `$XDG_DATA_HOME/layang-dev`
 //! (default `~/.local/share/layang-dev`) holds only the account's Google `sub`, `mail.db`,
@@ -15,14 +15,18 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use engine::http::Http;
-use engine::model::{AccountKey, INBOX, Intent, StoreEvent, ThreadKey, View};
-use engine::oauth::{self, AccountAccess, Interaction, OAuthClient};
+use engine::model::{AccountKey, HistoryChange, INBOX, Intent, StoreEvent, ThreadKey, UNREAD, View};
+use engine::oauth::{self, AccountAccess, OAuthClient};
 use engine::quota::{Priority, TokenBucket};
 use engine::store::{Reader, Store};
 use engine::sync::{self, ApiError, Backfill, GMAIL_BASE, Request, SyncError};
 use engine::vault::Vault;
 use layang::engine_heap::{self, EngineAlloc, live_bytes, peak_bytes, reset_peak};
 use zeroize::Zeroizing;
+
+#[cfg(target_os = "linux")]
+#[path = "gmail/watch.rs"]
+mod watch;
 
 #[global_allocator]
 static GLOBAL: EngineAlloc = EngineAlloc;
@@ -36,6 +40,8 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("check") => check(),
         Some("signin") => signin(),
+        #[cfg(target_os = "linux")]
+        Some("watch") => watch::run(),
         Some("sync") => Session::open().and_then(|mut s| s.sync(u32::try_from(num(1, 50)).unwrap_or(50))),
         Some("resync") => Session::open().and_then(|mut s| s.resync()),
         Some("backfill") => Session::open().and_then(|mut s| s.backfill(num(1, 3))),
@@ -44,7 +50,7 @@ fn main() -> ExitCode {
         }
         Some("search") if args.len() > 1 => Session::open().and_then(|mut s| s.search(&args[1..].join(" "))),
         Some("star-test") => Session::open().and_then(|mut s| s.star_test()),
-        _ => Err("usage: gmail check | signin | sync [THREADS] | resync | backfill [STEPS] | bodies [N] [LABEL] | \
+        _ => Err("usage: gmail check | signin | sync [THREADS] | watch (Linux) | resync | backfill [STEPS] | bodies [N] [LABEL] | \
                   search QUERY | star-test"
             .to_owned()),
     };
@@ -162,7 +168,7 @@ fn migrate_token_file(dir: &std::path::Path, client: &OAuthClient) -> Result<(),
     Ok(())
 }
 
-/// A foreground CLI session retains only the account id and short-lived access.
+/// Both one-shot and background sessions retain only the account id and short-lived access.
 struct Gmail {
     client: OAuthClient,
     http: Http,
@@ -187,7 +193,6 @@ impl Gmail {
         self.calls += 1;
         let url = format!("{GMAIL_BASE}{}", req.path());
         self.access.request(
-            Interaction::Foreground,
             || oauth::renew_access(&self.http, &self.client, &self.sub),
             |token| {
                 let res = match req.body() {
@@ -209,6 +214,7 @@ struct Session {
     store: Store,
     events: Receiver<StoreEvent>,
     reader: Reader,
+    new_mail: bool,
 }
 
 impl Session {
@@ -232,7 +238,7 @@ impl Session {
             priority: Priority::Incremental,
             calls: 0,
         };
-        Ok(Session { gmail, store, events, reader })
+        Ok(Session { gmail, store, events, reader, new_mail: false })
     }
 
     fn sync(&mut self, threads: u32) -> Result<(), String> {
@@ -252,7 +258,15 @@ impl Session {
             cursor
         };
         let t = Instant::now();
-        match sync::incremental(ACCOUNT, cursor, &mut |r| self.gmail.fetch(r), &mut emit) {
+        let mut apply_history = |batch: engine::model::SyncBatch| {
+            let incoming = batch.changes.iter().any(|change| {
+                matches!(change, HistoryChange::Added(m) if m.labels.contains(INBOX) && m.labels.contains(UNREAD) && !m.labels.contains("SENT"))
+            });
+            store.apply_sync(batch)?;
+            self.new_mail |= incoming;
+            Ok(())
+        };
+        match sync::incremental(ACCOUNT, cursor, &mut |r| self.gmail.fetch(r), &mut apply_history) {
             Ok((new, units)) => println!(
                 "incremental: cursor advanced by {}, {units} units, {:.2} s",
                 new.0.saturating_sub(cursor.0),

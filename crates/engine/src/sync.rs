@@ -14,8 +14,8 @@ use crate::store::StoreError;
 pub enum ApiError {
     /// 401 after a refresh, or `invalid_grant`.
     Auth,
-    /// A background wake cannot prompt for credentials.
-    NeedsForeground,
+    /// The desktop is locked or preparing for sleep.
+    DesktopInactive,
     PortalMissing,
     KeyringUnavailable,
     /// 429, or 403 `rateLimitExceeded` / `userRateLimitExceeded`.
@@ -45,7 +45,7 @@ impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ApiError::Auth => f.write_str("authorization failed"),
-            ApiError::NeedsForeground => f.write_str("open Layang to resume sync"),
+            ApiError::DesktopInactive => f.write_str("desktop is locked or asleep"),
             ApiError::PortalMissing => f.write_str("the Secret portal is unavailable"),
             ApiError::KeyringUnavailable => f.write_str("could not access the keyring"),
             ApiError::Quota => f.write_str("quota exceeded"),
@@ -492,7 +492,7 @@ pub fn dispatch(
             ApiError::Transient
             | ApiError::Quota
             | ApiError::Auth
-            | ApiError::NeedsForeground
+            | ApiError::DesktopInactive
             | ApiError::PortalMissing
             | ApiError::KeyringUnavailable,
         ) => OpOutcome::Retry {
@@ -724,8 +724,8 @@ pub enum SyncEvent {
     CursorExpired,
     Failed(ApiError),
     SignedIn,
-    /// Direct launch or explicit keyring retry, never a push or timer tick.
-    Foreground,
+    /// `AccountAccess` permits work again after unlock, resume or explicit retry.
+    AccessRestored,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -755,7 +755,9 @@ pub fn backoff_ms(attempt: u32) -> u64 {
 pub fn step(state: SyncState, event: SyncEvent) -> (SyncState, SyncAction) {
     use SyncState::{AuthRequired, Backoff, Idle, Running};
     match (state, event) {
-        (Idle, SyncEvent::Tick) => (Running { job: Job::Incremental, attempt: 0 }, SyncAction::Run(Job::Incremental)),
+        (Idle, SyncEvent::Tick | SyncEvent::AccessRestored) => {
+            (Running { job: Job::Incremental, attempt: 0 }, SyncAction::Run(Job::Incremental))
+        }
         (Running { .. }, SyncEvent::CursorExpired) => {
             (Running { job: Job::Resync, attempt: 0 }, SyncAction::Run(Job::Resync))
         }
@@ -765,16 +767,18 @@ pub fn step(state: SyncState, event: SyncEvent) -> (SyncState, SyncAction) {
         (Running { job, .. }, SyncEvent::Failed(ApiError::Auth)) => (AuthRequired { job }, SyncAction::Nothing),
         (
             Running { job, .. },
-            SyncEvent::Failed(ApiError::NeedsForeground | ApiError::PortalMissing | ApiError::KeyringUnavailable),
+            SyncEvent::Failed(ApiError::DesktopInactive | ApiError::PortalMissing | ApiError::KeyringUnavailable),
         ) => (SyncState::WaitingForAccess { job }, SyncAction::Nothing),
-        (SyncState::WaitingForAccess { job }, SyncEvent::Foreground | SyncEvent::SignedIn) => {
+        (SyncState::WaitingForAccess { job }, SyncEvent::AccessRestored | SyncEvent::SignedIn) => {
             (Running { job, attempt: 0 }, SyncAction::Run(job))
         }
         // A rejected request won't succeed on retry; the next tick starts over from the cursor.
         (Running { .. }, SyncEvent::Finished | SyncEvent::Failed(ApiError::NotFound | ApiError::Permanent(_))) => {
             (Idle, SyncAction::Nothing)
         }
-        (Backoff { job, attempt }, SyncEvent::Tick) => (Running { job, attempt }, SyncAction::Run(job)),
+        (Backoff { job, attempt }, SyncEvent::Tick | SyncEvent::AccessRestored) => {
+            (Running { job, attempt }, SyncAction::Run(job))
+        }
         (AuthRequired { job }, SyncEvent::SignedIn) => (Running { job, attempt: 0 }, SyncAction::Run(job)),
         (state, _) => (state, SyncAction::Nothing),
     }
@@ -806,11 +810,11 @@ mod tests {
     #[test]
     fn wakes_cannot_resume_a_job_waiting_for_keyring_access() {
         let (running, _) = SyncState::start();
-        for reason in [ApiError::NeedsForeground, ApiError::PortalMissing, ApiError::KeyringUnavailable] {
+        for reason in [ApiError::DesktopInactive, ApiError::PortalMissing, ApiError::KeyringUnavailable] {
             let (waiting, action) = step(running, SyncEvent::Failed(reason));
             assert_eq!(action, SyncAction::Nothing);
             assert_eq!(step(waiting, SyncEvent::Tick), (waiting, SyncAction::Nothing));
-            assert_eq!(step(waiting, SyncEvent::Foreground).1, SyncAction::Run(Job::Bootstrap));
+            assert_eq!(step(waiting, SyncEvent::AccessRestored).1, SyncAction::Run(Job::Bootstrap));
         }
     }
 

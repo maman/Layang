@@ -2,6 +2,7 @@
 //! owned by the sync thread. Calls block that thread until the response is read.
 
 use std::io::Read;
+use std::time::Duration;
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -101,10 +102,19 @@ impl Http {
         };
         let req = req.body(body).map_err(|_| ApiError::Permanent(400))?;
         self.rt.block_on(async {
-            let res = self.client.request(req).await.map_err(|_| ApiError::Transient)?;
+            // A pooled connection can go silent across suspend, including mid-response.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let res = tokio::time::timeout_at(deadline, self.client.request(req))
+                .await
+                .map_err(|_| ApiError::Transient)?
+                .map_err(|_| ApiError::Transient)?;
             let status = res.status().as_u16();
             let gzip = res.headers().get(CONTENT_ENCODING).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
-            let bytes = res.into_body().collect().await.map_err(|_| ApiError::Transient)?.to_bytes();
+            let bytes = tokio::time::timeout_at(deadline, res.into_body().collect())
+                .await
+                .map_err(|_| ApiError::Transient)?
+                .map_err(|_| ApiError::Transient)?
+                .to_bytes();
             let mut body = String::new();
             if gzip {
                 flate2::read::GzDecoder::new(&bytes[..]).read_to_string(&mut body).map_err(|_| ApiError::Transient)?;

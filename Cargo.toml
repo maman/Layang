@@ -11,6 +11,8 @@ publish = false
 [workspace.dependencies]
 engine = { path = "crates/engine" }
 ammonia = "4"
+ashpd = { version = "0.14", features = ["inhibit", "notification"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 mimalloc = { version = "0.1.52", default-features = false, features = ["extended"] }
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
 rusqlite = { version = "0.37", features = ["bundled"] }

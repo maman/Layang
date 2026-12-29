@@ -4,6 +4,7 @@
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -103,49 +104,144 @@ impl fmt::Debug for AccessToken {
     }
 }
 
-/// A wake may use an existing bearer but must never trigger an unlock dialog.
+/// Window visibility is independent of desktop lock and sleep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Interaction {
-    Background,
-    Foreground,
+pub enum DesktopEvent {
+    Locked,
+    Unlocked,
+    Suspend,
+    Resume,
+    Retry,
 }
 
 #[derive(Debug, Default)]
 pub struct AccountAccess {
     token: Option<AccessToken>,
+    events: Option<Receiver<DesktopEvent>>,
+    locked: bool,
+    sleeping: bool,
+    blocked: Option<ApiError>,
 }
 
 impl AccountAccess {
-    /// Clear on desktop lock, suspend, account removal or expiry.
-    pub fn clear(&mut self) {
-        self.token = None;
+    /// Wait for the desktop to confirm it is awake and unlocked before opening the vault.
+    pub fn watch(events: Receiver<DesktopEvent>) -> Result<Self, ApiError> {
+        let mut access = Self { events: Some(events), locked: true, ..Self::default() };
+        access.wait(Duration::ZERO)?;
+        Ok(access)
     }
 
-    /// Reuse a live bearer. Only foreground work can acquire one, including after a 401.
+    /// A real unlock or resume interrupts the poll interval. Paused accounts have no timer.
+    pub fn wait(&mut self, interval: Duration) -> Result<(), ApiError> {
+        let deadline = Instant::now() + interval;
+        loop {
+            let events = self.events.as_ref().ok_or(ApiError::DesktopInactive)?;
+            let event = if self.paused() {
+                events.recv().map_err(|_| ApiError::DesktopInactive)?
+            } else {
+                match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(event) => event,
+                    Err(RecvTimeoutError::Timeout) => return Ok(()),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        self.desktop(DesktopEvent::Locked);
+                        return Err(ApiError::DesktopInactive);
+                    }
+                }
+            };
+            if self.desktop(event) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Observe events queued during a blocking keyring or network call.
+    pub fn update_desktop(&mut self) -> Result<bool, ApiError> {
+        let mut catch_up = false;
+        while let Some(events) = &self.events {
+            match events.try_recv() {
+                Ok(event) => catch_up |= self.desktop(event),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.desktop(DesktopEvent::Locked);
+                    return Err(ApiError::DesktopInactive);
+                }
+            }
+        }
+        Ok(catch_up && !self.paused())
+    }
+
+    /// Returns true once when the caller should catch up from the stored cursor.
+    pub fn desktop(&mut self, event: DesktopEvent) -> bool {
+        let was_paused = self.paused();
+        match event {
+            DesktopEvent::Locked => self.locked = true,
+            DesktopEvent::Suspend => self.sleeping = true,
+            DesktopEvent::Resume => self.sleeping = false,
+            DesktopEvent::Unlocked if !self.locked => return false,
+            DesktopEvent::Unlocked | DesktopEvent::Retry => {
+                if event == DesktopEvent::Unlocked {
+                    self.locked = false;
+                }
+                // Unlocking a desktop cannot repair a revoked Google grant.
+                if self.blocked != Some(ApiError::Auth) {
+                    self.blocked = None;
+                }
+            }
+        }
+        if self.locked || self.sleeping {
+            self.token = None;
+        }
+        was_paused && !self.paused()
+    }
+
+    #[must_use]
+    pub fn paused(&self) -> bool {
+        self.locked || self.sleeping || self.blocked.is_some()
+    }
+
+    /// Polls and pushes may renew while unlocked. A cancelled unlock must not prompt on every tick.
     pub fn request(
         &mut self,
-        interaction: Interaction,
         renew: impl FnOnce() -> Result<AccessToken, ApiError>,
         mut send: impl FnMut(&str) -> Result<String, ApiError>,
     ) -> Result<String, ApiError> {
+        self.update_desktop()?;
+        if self.locked || self.sleeping {
+            return Err(ApiError::DesktopInactive);
+        }
+        if let Some(reason) = self.blocked {
+            return Err(reason);
+        }
         if let Some(access) = &self.token
-            && Instant::now() < access.expires_at
+            && access.expires_at.saturating_duration_since(Instant::now()) > Duration::from_mins(5)
         {
             match send(&access.token) {
-                Err(ApiError::Auth) => (),
+                Err(ApiError::Auth) => {
+                    self.update_desktop()?;
+                    if self.paused() {
+                        return Err(ApiError::DesktopInactive);
+                    }
+                }
                 result => return result,
             }
         }
-        self.clear();
-        if interaction == Interaction::Background {
-            return Err(ApiError::NeedsForeground);
+        self.token = None;
+        let access = renew().inspect_err(|&error| {
+            if matches!(error, ApiError::KeyringUnavailable | ApiError::PortalMissing | ApiError::Auth) {
+                self.blocked = Some(error);
+            }
+        })?;
+        self.update_desktop()?;
+        if self.paused() {
+            return Err(ApiError::DesktopInactive);
         }
-        let access = renew()?;
         if access.expires_at <= Instant::now() {
             return Err(ApiError::Transient);
         }
         let result = send(&access.token);
-        if !matches!(result, Err(ApiError::Auth)) {
+        if matches!(result, Err(ApiError::Auth)) {
+            self.blocked = Some(ApiError::Auth);
+        } else {
             self.token = Some(access);
         }
         result
@@ -416,37 +512,85 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wakes_use_only_live_access_and_never_renew_even_on_401() {
-        use Interaction::{Background, Foreground};
+    fn background_renews_before_expiry_and_reuses_live_access() {
         let mut account = AccountAccess::default();
-        let live = || Ok(AccessToken { token: Zeroizing::new("live".into()), expires_at: expiry(60) });
+        let live = || Ok(AccessToken { token: Zeroizing::new("live".into()), expires_at: expiry(3600) });
         let no_unlock = || Err(ApiError::KeyringUnavailable);
         let send = |token: &str| {
             assert_eq!(token, "live");
             Ok(String::new())
         };
-        let deferred = Err(ApiError::NeedsForeground);
-        assert_eq!(account.request(Background, no_unlock, send), deferred);
-        account.request(Foreground, live, send).unwrap();
-        account.request(Background, no_unlock, send).unwrap();
-        assert_eq!(account.request(Background, no_unlock, |_| Err(ApiError::Auth)), deferred);
-        assert_eq!(account.request(Background, no_unlock, send), deferred);
-        account.request(Foreground, live, send).unwrap();
-        account.clear();
-        assert_eq!(account.request(Background, no_unlock, send), deferred);
-        account.token = Some(AccessToken { token: Zeroizing::new("expired".into()), expires_at: Instant::now() });
-        assert_eq!(account.request(Background, no_unlock, send), deferred);
-        assert_eq!(account.request(Foreground, no_unlock, send), Err(ApiError::KeyringUnavailable));
+        account.request(live, send).unwrap();
+        account.request(no_unlock, send).unwrap();
+        for seconds in [300, 0] {
+            account.token = Some(AccessToken { token: Zeroizing::new("old".into()), expires_at: expiry(seconds) });
+            account.request(live, send).unwrap();
+        }
     }
 
     #[test]
-    fn foreground_replaces_a_rejected_bearer_only_once() {
+    fn lock_during_renewal_discards_the_result_before_sending() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(DesktopEvent::Unlocked).unwrap();
+        let mut account = AccountAccess::watch(rx).unwrap();
+        let result = account.request(
+            || {
+                tx.send(DesktopEvent::Locked).unwrap();
+                Ok(AccessToken { token: Zeroizing::new("live".into()), expires_at: expiry(3600) })
+            },
+            |_| unreachable!(),
+        );
+        assert_eq!(result, Err(ApiError::DesktopInactive));
+        tx.send(DesktopEvent::Unlocked).unwrap();
+        account.wait(Duration::from_mins(1)).unwrap();
+        assert_eq!(account.request(|| Err(ApiError::Transient), |_| unreachable!()), Err(ApiError::Transient));
+    }
+
+    #[test]
+    fn sleep_and_lock_require_both_resume_and_unlock_in_either_order() {
+        use DesktopEvent::{Locked, Resume, Suspend, Unlocked};
         let mut account = AccountAccess::default();
-        let token = |s: &str| Ok(AccessToken { token: Zeroizing::new(s.into()), expires_at: expiry(60) });
-        account.request(Interaction::Foreground, || token("old"), |_| Ok(String::new())).unwrap();
+        let live = || Ok(AccessToken { token: Zeroizing::new("live".into()), expires_at: expiry(3600) });
+        let send = |_: &str| Ok(String::new());
+        for (first, last) in [(Resume, Unlocked), (Unlocked, Resume)] {
+            account.request(live, send).unwrap();
+            assert!(!account.desktop(Locked));
+            assert!(!account.desktop(Suspend));
+            assert!(!account.desktop(first));
+            assert_eq!(account.request(live, send), Err(ApiError::DesktopInactive));
+            assert!(account.desktop(last));
+            assert!(!account.desktop(last));
+            assert_eq!(account.request(|| Err(ApiError::Transient), send), Err(ApiError::Transient));
+        }
+        assert!(!account.desktop(Suspend));
+        assert!(account.desktop(Resume));
+    }
+
+    #[test]
+    fn cancelled_unlock_stays_paused_until_retry_or_real_unlock() {
+        use DesktopEvent::{Locked, Retry, Unlocked};
+        let mut account = AccountAccess::default();
+        let send = |_: &str| Ok(String::new());
+        for error in [ApiError::PortalMissing, ApiError::KeyringUnavailable] {
+            assert_eq!(account.request(|| Err(error), send), Err(error));
+            assert!(!account.desktop(Unlocked));
+            assert_eq!(account.request(|| Err(ApiError::Transient), send), Err(error));
+            if error == ApiError::PortalMissing {
+                assert!(account.desktop(Retry));
+            } else {
+                assert!(!account.desktop(Locked));
+                assert!(account.desktop(Unlocked));
+            }
+        }
+    }
+
+    #[test]
+    fn background_replaces_a_rejected_bearer_only_once() {
+        let mut account = AccountAccess::default();
+        let token = |s: &str| Ok(AccessToken { token: Zeroizing::new(s.into()), expires_at: expiry(3600) });
+        account.request(|| token("old"), |_| Ok(String::new())).unwrap();
         let mut tried = Vec::new();
         let result = account.request(
-            Interaction::Foreground,
             || token("new"),
             |value| {
                 tried.push(value.to_owned());
@@ -455,10 +599,9 @@ mod tests {
         );
         assert_eq!(tried, ["old", "new"]);
         assert_eq!(result, Err(ApiError::Auth));
-        assert_eq!(
-            account.request(Interaction::Background, || token("new"), |_| Ok(String::new())),
-            Err(ApiError::NeedsForeground)
-        );
+        assert!(!account.desktop(DesktopEvent::Locked));
+        assert!(!account.desktop(DesktopEvent::Unlocked));
+        assert_eq!(account.request(|| token("new"), |_| Ok(String::new())), Err(ApiError::Auth));
     }
 
     #[test]
