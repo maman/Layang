@@ -13,7 +13,7 @@ ListView {
     readonly property bool multi: selectedIds.length > 0
     signal chosen(var row)
     signal toggleRequested(var row)
-    readonly property int rowHeight: 6 * Kirigami.Units.gridUnit
+    readonly property int rowHeight: Math.round(5.5 * Kirigami.Units.gridUnit)
     property var pages: ({})
     property int pendingIndex: -1
     property int cursor: -1
@@ -224,7 +224,7 @@ ListView {
             id: avatar
             visible: cell.loaded
             x: check.visible ? check.x + check.width + 10 : 18
-            y: 10
+            y: 7
             size: 32
             name: cell.row?.participants ?? ""
         }
@@ -257,6 +257,9 @@ ListView {
                     radius: 4
                 }
                 QQC.Label {
+                    Layout.minimumWidth: 0
+                    Layout.fillWidth: true
+                    Layout.maximumWidth: implicitWidth
                     textFormat: Text.PlainText
                     text: cell.row?.participants ?? ""
                     elide: Text.ElideRight
@@ -304,7 +307,7 @@ ListView {
             LabelChips {
                 visible: woken || labels.length > 0 || attachment.length > 0
                 Layout.fillWidth: true
-                Layout.topMargin: 5
+                Layout.topMargin: 2
                 labels: cell.tags
                 woken: !!cell.row?.woken
                 attachment: cell.row?.attachment ?? ""
