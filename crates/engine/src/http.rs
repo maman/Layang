@@ -5,13 +5,14 @@ use std::io::Read;
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
-use hyper::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, USER_AGENT};
+use hyper::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue, USER_AGENT};
 use hyper::{Method, Request};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use tokio::runtime::Runtime;
+use zeroize::Zeroizing;
 
 use crate::sync::ApiError;
 
@@ -68,13 +69,13 @@ impl Http {
     }
 
     /// POST of an `application/x-www-form-urlencoded` body.
-    pub fn post_form(&self, url: &str, form: String) -> Result<Response, ApiError> {
-        self.send(Method::POST, url, None, Some(("application/x-www-form-urlencoded", form)))
+    pub(crate) fn post_form(&self, url: &str, form: Zeroizing<String>) -> Result<Response, ApiError> {
+        self.send(Method::POST, url, None, Some(("application/x-www-form-urlencoded", Bytes::from_owner(form))))
     }
 
     /// POST of a JSON body with a bearer token.
     pub fn post_json(&self, url: &str, bearer: &str, json: String) -> Result<Response, ApiError> {
-        self.send(Method::POST, url, Some(bearer), Some(("application/json", json)))
+        self.send(Method::POST, url, Some(bearer), Some(("application/json", json.into())))
     }
 
     fn send(
@@ -82,16 +83,19 @@ impl Http {
         method: Method,
         url: &str,
         bearer: Option<&str>,
-        body: Option<(&str, String)>,
+        body: Option<(&str, Bytes)>,
     ) -> Result<Response, ApiError> {
         let mut req = Request::builder().method(method).uri(url).header(USER_AGENT, UA).header(ACCEPT_ENCODING, "gzip");
         if let Some(token) = bearer {
-            req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+            let bytes = Bytes::from_owner(Zeroizing::new(format!("Bearer {token}")));
+            let mut value = HeaderValue::from_maybe_shared(bytes).map_err(|_| ApiError::Auth)?;
+            value.set_sensitive(true);
+            req = req.header(AUTHORIZATION, value);
         }
         let body = match body {
             Some((content_type, body)) => {
                 req = req.header(CONTENT_TYPE, content_type);
-                Full::new(Bytes::from(body))
+                Full::new(body)
             }
             None => Full::new(Bytes::new()),
         };

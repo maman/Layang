@@ -14,6 +14,10 @@ use crate::store::StoreError;
 pub enum ApiError {
     /// 401 after a refresh, or `invalid_grant`.
     Auth,
+    /// A background wake cannot prompt for credentials.
+    NeedsForeground,
+    PortalMissing,
+    KeyringUnavailable,
     /// 429, or 403 `rateLimitExceeded` / `userRateLimitExceeded`.
     Quota,
     NotFound,
@@ -41,6 +45,9 @@ impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ApiError::Auth => f.write_str("authorization failed"),
+            ApiError::NeedsForeground => f.write_str("open Layang to resume sync"),
+            ApiError::PortalMissing => f.write_str("the Secret portal is unavailable"),
+            ApiError::KeyringUnavailable => f.write_str("could not access the keyring"),
             ApiError::Quota => f.write_str("quota exceeded"),
             ApiError::NotFound => f.write_str("not found"),
             ApiError::Permanent(s) => write!(f, "request rejected ({s})"),
@@ -481,7 +488,14 @@ pub fn dispatch(
         Ok(_) => OpOutcome::Done,
         Err(ApiError::NotFound | ApiError::Permanent(_)) => OpOutcome::Dropped,
         // Auth also waits: the queue resumes once the user signs in again and a retry succeeds.
-        Err(ApiError::Transient | ApiError::Quota | ApiError::Auth) => OpOutcome::Retry {
+        Err(
+            ApiError::Transient
+            | ApiError::Quota
+            | ApiError::Auth
+            | ApiError::NeedsForeground
+            | ApiError::PortalMissing
+            | ApiError::KeyringUnavailable,
+        ) => OpOutcome::Retry {
             not_before: now_ms.saturating_add(i64::try_from(backoff_ms(attempts + 1)).unwrap_or(i64::MAX)),
         },
     }
@@ -699,6 +713,7 @@ pub enum SyncState {
     Running { job: Job, attempt: u32 },
     Backoff { job: Job, attempt: u32 },
     AuthRequired { job: Job },
+    WaitingForAccess { job: Job },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -709,6 +724,8 @@ pub enum SyncEvent {
     CursorExpired,
     Failed(ApiError),
     SignedIn,
+    /// Direct launch or explicit keyring retry, never a push or timer tick.
+    Foreground,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -746,6 +763,13 @@ pub fn step(state: SyncState, event: SyncEvent) -> (SyncState, SyncAction) {
             (Backoff { job, attempt: attempt + 1 }, SyncAction::RetryAfterMs(backoff_ms(attempt + 1)))
         }
         (Running { job, .. }, SyncEvent::Failed(ApiError::Auth)) => (AuthRequired { job }, SyncAction::Nothing),
+        (
+            Running { job, .. },
+            SyncEvent::Failed(ApiError::NeedsForeground | ApiError::PortalMissing | ApiError::KeyringUnavailable),
+        ) => (SyncState::WaitingForAccess { job }, SyncAction::Nothing),
+        (SyncState::WaitingForAccess { job }, SyncEvent::Foreground | SyncEvent::SignedIn) => {
+            (Running { job, attempt: 0 }, SyncAction::Run(job))
+        }
         // A rejected request won't succeed on retry; the next tick starts over from the cursor.
         (Running { .. }, SyncEvent::Finished | SyncEvent::Failed(ApiError::NotFound | ApiError::Permanent(_))) => {
             (Idle, SyncAction::Nothing)
@@ -777,6 +801,17 @@ mod tests {
         assert_eq!(step(s, SyncEvent::Tick).1, SyncAction::Nothing, "ticks don't run while signed out");
         assert_eq!(step(s, SyncEvent::SignedIn).1, SyncAction::Run(Job::Resync));
         assert_eq!(backoff_ms(30), 300_000);
+    }
+
+    #[test]
+    fn wakes_cannot_resume_a_job_waiting_for_keyring_access() {
+        let (running, _) = SyncState::start();
+        for reason in [ApiError::NeedsForeground, ApiError::PortalMissing, ApiError::KeyringUnavailable] {
+            let (waiting, action) = step(running, SyncEvent::Failed(reason));
+            assert_eq!(action, SyncAction::Nothing);
+            assert_eq!(step(waiting, SyncEvent::Tick), (waiting, SyncAction::Nothing));
+            assert_eq!(step(waiting, SyncEvent::Foreground).1, SyncAction::Run(Job::Bootstrap));
+        }
     }
 
     #[test]

@@ -10,9 +10,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::http::Http;
 use crate::sync::ApiError;
+use crate::vault::{Vault, VaultError};
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -77,7 +79,7 @@ impl From<std::io::Error> for OAuthError {
 
 /// Tokens from a finished sign-in.
 pub struct SignedIn {
-    pub refresh_token: String,
+    pub refresh_token: Zeroizing<String>,
     pub access: AccessToken,
     /// Google's stable account id, from the id token.
     pub sub: String,
@@ -91,7 +93,7 @@ impl fmt::Debug for SignedIn {
 }
 
 pub struct AccessToken {
-    pub token: String,
+    pub token: Zeroizing<String>,
     pub expires_at: Instant,
 }
 
@@ -99,6 +101,71 @@ impl fmt::Debug for AccessToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AccessToken").field("expires_at", &self.expires_at).finish_non_exhaustive()
     }
+}
+
+/// A wake may use an existing bearer but must never trigger an unlock dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interaction {
+    Background,
+    Foreground,
+}
+
+#[derive(Debug, Default)]
+pub struct AccountAccess {
+    token: Option<AccessToken>,
+}
+
+impl AccountAccess {
+    /// Clear on desktop lock, suspend, account removal or expiry.
+    pub fn clear(&mut self) {
+        self.token = None;
+    }
+
+    /// Reuse a live bearer. Only foreground work can acquire one, including after a 401.
+    pub fn request(
+        &mut self,
+        interaction: Interaction,
+        renew: impl FnOnce() -> Result<AccessToken, ApiError>,
+        mut send: impl FnMut(&str) -> Result<String, ApiError>,
+    ) -> Result<String, ApiError> {
+        if let Some(access) = &self.token
+            && Instant::now() < access.expires_at
+        {
+            match send(&access.token) {
+                Err(ApiError::Auth) => (),
+                result => return result,
+            }
+        }
+        self.clear();
+        if interaction == Interaction::Background {
+            return Err(ApiError::NeedsForeground);
+        }
+        let access = renew()?;
+        if access.expires_at <= Instant::now() {
+            return Err(ApiError::Transient);
+        }
+        let result = send(&access.token);
+        if !matches!(result, Err(ApiError::Auth)) {
+            self.token = Some(access);
+        }
+        result
+    }
+}
+
+/// Drop the platform keyring before sending anything over the network.
+pub fn renew_access(http: &Http, client: &OAuthClient, sub: &str) -> Result<AccessToken, ApiError> {
+    let token = Vault::open()
+        .and_then(|vault| vault.load(sub))
+        .map_err(|e| match e {
+            VaultError::PortalMissing => ApiError::PortalMissing,
+            VaultError::Unavailable(_) | VaultError::Store(_) => ApiError::KeyringUnavailable,
+        })?
+        .ok_or(ApiError::Auth)?;
+    refresh(http, client, &token).map_err(|e| match e {
+        OAuthError::Api(error) => error,
+        OAuthError::Rejected(reason) if reason == "invalid_grant" => ApiError::Auth,
+        _ => ApiError::Transient,
+    })
 }
 
 /// The S256 challenge for a PKCE verifier (RFC 7636).
@@ -119,7 +186,7 @@ pub struct Authorization {
     listener: TcpListener,
     redirect_uri: String,
     state: String,
-    verifier: String,
+    verifier: Zeroizing<String>,
 }
 
 impl fmt::Debug for Authorization {
@@ -132,7 +199,7 @@ impl fmt::Debug for Authorization {
 pub fn begin(client: &OAuthClient) -> Result<Authorization, OAuthError> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let redirect_uri = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
-    let verifier = random_token()?;
+    let verifier = Zeroizing::new(random_token()?);
     let state = random_token()?;
     let url = format!(
         "{AUTH_URL}?response_type=code&access_type=offline&prompt=consent&code_challenge_method=S256\
@@ -156,7 +223,7 @@ impl Authorization {
                 Ok((stream, _)) => {
                     stream.set_nonblocking(false)?;
                     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-                    let mut line = String::new();
+                    let mut line = Zeroizing::new(String::new());
                     BufReader::new(&stream).read_line(&mut line)?;
                     // "GET /?code=…&state=… HTTP/1.1"; anything else, such as /favicon.ico, is ignored.
                     let Some(target) = line.split_whitespace().nth(1).filter(|t| t.starts_with("/?")) else {
@@ -174,7 +241,7 @@ impl Authorization {
                         "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\n\r\n{page}",
                         page.len()
                     );
-                    break result?;
+                    break Zeroizing::new(result?);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if Instant::now() > deadline {
@@ -185,14 +252,14 @@ impl Authorization {
                 Err(e) => return Err(e.into()),
             }
         };
-        let form = format!(
-            "grant_type=authorization_code&code={}&code_verifier={}&redirect_uri={}&client_id={}&client_secret={}",
-            encode(&code),
-            self.verifier,
-            encode(&self.redirect_uri),
-            encode(&client.id),
-            encode(&client.secret)
-        );
+        let form = token_form(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("code_verifier", &self.verifier),
+            ("redirect_uri", &self.redirect_uri),
+            ("client_id", &client.id),
+            ("client_secret", &client.secret),
+        ]);
         let tokens = token_call(http, form)?;
         let refresh_token = tokens.refresh_token.ok_or_else(|| OAuthError::Decode("no refresh_token".into()))?;
         let id_token = tokens.id_token.ok_or_else(|| OAuthError::Decode("no id_token".into()))?;
@@ -208,12 +275,12 @@ impl Authorization {
 
 /// Exchanges a refresh token for a new access token (one-shot).
 pub fn refresh(http: &Http, client: &OAuthClient, refresh_token: &str) -> Result<AccessToken, OAuthError> {
-    let form = format!(
-        "grant_type=refresh_token&refresh_token={}&client_id={}&client_secret={}",
-        encode(refresh_token),
-        encode(&client.id),
-        encode(&client.secret)
-    );
+    let form = token_form(&[
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+        ("client_id", &client.id),
+        ("client_secret", &client.secret),
+    ]);
     let tokens = token_call(http, form)?;
     Ok(AccessToken { token: tokens.access_token, expires_at: expiry(tokens.expires_in) })
 }
@@ -224,10 +291,10 @@ fn expiry(expires_in: u64) -> Instant {
 
 #[derive(Deserialize)]
 struct TokenResponse {
-    access_token: String,
+    access_token: Zeroizing<String>,
     expires_in: u64,
-    refresh_token: Option<String>,
-    id_token: Option<String>,
+    refresh_token: Option<Zeroizing<String>>,
+    id_token: Option<Zeroizing<String>>,
 }
 
 #[derive(Deserialize)]
@@ -235,12 +302,28 @@ struct TokenError {
     error: String,
 }
 
-fn token_call(http: &Http, form: String) -> Result<TokenResponse, OAuthError> {
-    let res = http.post_form(TOKEN_URL, form).map_err(OAuthError::Api)?;
-    if res.status == 200 {
-        return serde_json::from_str(&res.body).map_err(|e| OAuthError::Decode(e.to_string()));
+/// Reserve the worst-case encoded size so growing the form never frees a partial secret.
+fn token_form(fields: &[(&str, &str)]) -> Zeroizing<String> {
+    let capacity = fields.iter().map(|(k, v)| k.len() + 2 + 3 * v.len()).sum();
+    let mut form = Zeroizing::new(String::with_capacity(capacity));
+    for (key, value) in fields {
+        if !form.is_empty() {
+            form.push('&');
+        }
+        form.push_str(key);
+        form.push('=');
+        encode_into(value, &mut form);
     }
-    match serde_json::from_str::<TokenError>(&res.body) {
+    form
+}
+
+fn token_call(http: &Http, form: Zeroizing<String>) -> Result<TokenResponse, OAuthError> {
+    let res = http.post_form(TOKEN_URL, form).map_err(OAuthError::Api)?;
+    let body = Zeroizing::new(res.body);
+    if res.status == 200 {
+        return serde_json::from_str(&body).map_err(|e| OAuthError::Decode(e.to_string()));
+    }
+    match serde_json::from_str::<TokenError>(&body) {
         Ok(e) if (400..500).contains(&res.status) => Err(OAuthError::Rejected(e.error)),
         _ => Err(OAuthError::Api(ApiError::from_status(res.status, ""))),
     }
@@ -289,6 +372,11 @@ fn parse_redirect(target: &str, state: &str) -> Result<String, OAuthError> {
 /// Percent-encodes everything outside RFC 3986's unreserved set.
 pub(crate) fn encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
+    encode_into(s, &mut out);
+    out
+}
+
+fn encode_into(s: &str, out: &mut String) {
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
             out.push(char::from(b));
@@ -297,7 +385,6 @@ pub(crate) fn encode(s: &str) -> String {
             out.extend(['%', char::from(HEX[usize::from(b >> 4)]), char::from(HEX[usize::from(b & 15)])]);
         }
     }
-    out
 }
 
 /// Decodes `%XX` and `+` in a query value; malformed escapes are kept as they are.
@@ -327,6 +414,52 @@ fn decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wakes_use_only_live_access_and_never_renew_even_on_401() {
+        use Interaction::{Background, Foreground};
+        let mut account = AccountAccess::default();
+        let live = || Ok(AccessToken { token: Zeroizing::new("live".into()), expires_at: expiry(60) });
+        let no_unlock = || Err(ApiError::KeyringUnavailable);
+        let send = |token: &str| {
+            assert_eq!(token, "live");
+            Ok(String::new())
+        };
+        let deferred = Err(ApiError::NeedsForeground);
+        assert_eq!(account.request(Background, no_unlock, send), deferred);
+        account.request(Foreground, live, send).unwrap();
+        account.request(Background, no_unlock, send).unwrap();
+        assert_eq!(account.request(Background, no_unlock, |_| Err(ApiError::Auth)), deferred);
+        assert_eq!(account.request(Background, no_unlock, send), deferred);
+        account.request(Foreground, live, send).unwrap();
+        account.clear();
+        assert_eq!(account.request(Background, no_unlock, send), deferred);
+        account.token = Some(AccessToken { token: Zeroizing::new("expired".into()), expires_at: Instant::now() });
+        assert_eq!(account.request(Background, no_unlock, send), deferred);
+        assert_eq!(account.request(Foreground, no_unlock, send), Err(ApiError::KeyringUnavailable));
+    }
+
+    #[test]
+    fn foreground_replaces_a_rejected_bearer_only_once() {
+        let mut account = AccountAccess::default();
+        let token = |s: &str| Ok(AccessToken { token: Zeroizing::new(s.into()), expires_at: expiry(60) });
+        account.request(Interaction::Foreground, || token("old"), |_| Ok(String::new())).unwrap();
+        let mut tried = Vec::new();
+        let result = account.request(
+            Interaction::Foreground,
+            || token("new"),
+            |value| {
+                tried.push(value.to_owned());
+                Err(ApiError::Auth)
+            },
+        );
+        assert_eq!(tried, ["old", "new"]);
+        assert_eq!(result, Err(ApiError::Auth));
+        assert_eq!(
+            account.request(Interaction::Background, || token("new"), |_| Ok(String::new())),
+            Err(ApiError::NeedsForeground)
+        );
+    }
 
     #[test]
     fn pkce_challenge_matches_rfc_7636_appendix_b() {

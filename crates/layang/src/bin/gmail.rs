@@ -16,12 +16,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use engine::http::Http;
 use engine::model::{AccountKey, INBOX, Intent, StoreEvent, ThreadKey, View};
-use engine::oauth::{self, AccessToken, OAuthClient};
+use engine::oauth::{self, AccountAccess, Interaction, OAuthClient};
 use engine::quota::{Priority, TokenBucket};
 use engine::store::{Reader, Store};
 use engine::sync::{self, ApiError, Backfill, GMAIL_BASE, Request, SyncError};
 use engine::vault::Vault;
 use layang::engine_heap::{self, EngineAlloc, live_bytes, peak_bytes, reset_peak};
+use zeroize::Zeroizing;
 
 #[global_allocator]
 static GLOBAL: EngineAlloc = EngineAlloc;
@@ -120,7 +121,8 @@ fn check() -> Result<(), String> {
 fn signin() -> Result<(), String> {
     let client = client()?;
     let dir = state_dir()?;
-    let vault = Vault::open().map_err(err)?;
+    // Check availability before browser consent, without keeping the vault unlocked while we wait.
+    drop(Vault::open().map_err(err)?);
     let http = Http::new().map_err(err)?;
     let auth = oauth::begin(&client).map_err(err)?;
     let url_file = dir.join("auth-url");
@@ -129,7 +131,8 @@ fn signin() -> Result<(), String> {
     let result = auth.finish(&http, &client, Duration::from_mins(15));
     let _ = fs::remove_file(&url_file);
     let signed_in = result.map_err(err)?;
-    vault.save(&signed_in.sub, &signed_in.refresh_token).map_err(err)?;
+    Vault::open().map_err(err)?.save(&signed_in.sub, &signed_in.refresh_token).map_err(err)?;
+    drop(signed_in.refresh_token);
     fs::write(dir.join("account"), &signed_in.sub).map_err(err)?;
     println!("signed in as {}; refresh token saved in the credential store", mask(&signed_in.email));
     Ok(())
@@ -137,32 +140,34 @@ fn signin() -> Result<(), String> {
 
 /// Moves a refresh token saved by the first prototype, as a 0600 file, into the credential
 /// store under the account's `sub`, then deletes the file.
-fn migrate_token_file(dir: &std::path::Path, client: &OAuthClient, vault: &Vault) -> Result<(), String> {
+fn migrate_token_file(dir: &std::path::Path, client: &OAuthClient) -> Result<(), String> {
     #[derive(serde::Deserialize)]
     struct UserInfo {
         sub: String,
     }
     let file = dir.join("refresh-token");
     let Ok(token) = fs::read_to_string(&file) else { return Ok(()) };
+    let token = Zeroizing::new(token);
     let http = Http::new().map_err(err)?;
     let access = oauth::refresh(&http, client, token.trim()).map_err(err)?;
     let body = http
         .get("https://openidconnect.googleapis.com/v1/userinfo", &access.token)
         .and_then(engine::http::Response::ok);
     let info: UserInfo = serde_json::from_str(&body.map_err(err)?).map_err(err)?;
-    vault.save(&info.sub, token.trim()).map_err(err)?;
+    Vault::open().map_err(err)?.save(&info.sub, token.trim()).map_err(err)?;
+    drop(token);
     fs::write(dir.join("account"), &info.sub).map_err(err)?;
     fs::remove_file(&file).map_err(err)?;
     println!("moved the refresh token from its file into the credential store");
     Ok(())
 }
 
-/// The signed-in Gmail connection: HTTP client, tokens, and quota bucket.
+/// A foreground CLI session retains only the account id and short-lived access.
 struct Gmail {
     client: OAuthClient,
     http: Http,
-    refresh_token: String,
-    access: AccessToken,
+    sub: String,
+    access: AccountAccess,
     bucket: TokenBucket,
     started: Instant,
     priority: Priority,
@@ -181,19 +186,20 @@ impl Gmail {
         }
         self.calls += 1;
         let url = format!("{GMAIL_BASE}{}", req.path());
-        let send = |http: &Http, token: &str| match req.body() {
-            Some(json) => http.post_json(&url, token, json),
-            None => http.get(&url, token),
-        };
-        let res = send(&self.http, &self.access.token)?;
-        if std::env::var_os("LAYANG_DEV_TRACE").is_some() {
-            eprintln!("  {} -> {} ({} bytes)", req.path(), res.status, res.body.len());
-        }
-        if res.status != 401 {
-            return res.ok();
-        }
-        self.access = oauth::refresh(&self.http, &self.client, &self.refresh_token).map_err(|_| ApiError::Auth)?;
-        send(&self.http, &self.access.token)?.ok()
+        self.access.request(
+            Interaction::Foreground,
+            || oauth::renew_access(&self.http, &self.client, &self.sub),
+            |token| {
+                let res = match req.body() {
+                    Some(json) => self.http.post_json(&url, token, json),
+                    None => self.http.get(&url, token),
+                }?;
+                if std::env::var_os("LAYANG_DEV_TRACE").is_some() {
+                    eprintln!("  {} -> {} ({} bytes)", req.path(), res.status, res.body.len());
+                }
+                res.ok()
+            },
+        )
     }
 }
 
@@ -209,12 +215,9 @@ impl Session {
     fn open() -> Result<Session, String> {
         let client = client()?;
         let dir = state_dir()?;
-        let vault = Vault::open().map_err(err)?;
-        migrate_token_file(&dir, &client, &vault)?;
+        migrate_token_file(&dir, &client)?;
         let sub = fs::read_to_string(dir.join("account")).map_err(|_| "not signed in; run `gmail signin`")?;
-        let refresh_token = vault.load(sub.trim()).map_err(err)?.ok_or("no token in the credential store; sign in")?;
         let http = Http::new().map_err(err)?;
-        let access = oauth::refresh(&http, &client, &refresh_token).map_err(err)?;
         let db = dir.join("mail.db");
         let (store, events) = Store::open(&db, engine_heap::tag_thread).map_err(err)?;
         store.add_account(ACCOUNT).map_err(err)?;
@@ -222,8 +225,8 @@ impl Session {
         let gmail = Gmail {
             client,
             http,
-            refresh_token,
-            access,
+            sub: sub.trim().to_owned(),
+            access: AccountAccess::default(),
             bucket: TokenBucket::full(0),
             started: Instant::now(),
             priority: Priority::Incremental,
