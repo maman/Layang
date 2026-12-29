@@ -1,0 +1,9 @@
+<RCC>
+  <qresource prefix="/">
+    <file>qml/Main.qml</file>
+    <file>qml/Avatar.qml</file>
+    <file>qml/LabelChips.qml</file>
+    <file>qml/ThreadList.qml</file>
+    <file>qml/Reader.qml</file>
+  </qresource>
+</RCC>

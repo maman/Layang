@@ -1,6 +1,7 @@
-//! The Layang app: the Qt bridge (not built in this prototype) and the engine heap allocator.
+//! The Layang desktop and command-line clients share one Gmail session implementation.
 
 pub mod engine_heap;
+pub mod gmail;
 
 /// SQLite's current and high-water heap use in bytes, the other half of the engine gauge.
 #[must_use]

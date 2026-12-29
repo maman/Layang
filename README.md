@@ -2,11 +2,22 @@
 
 Layang is a fast email client for Gmail on the KDE Plasma desktop. *Layang* is Javanese for "letter".
 
-It talks to Gmail through Google's own Gmail API, the way Mimestream does on macOS, and follows KDE's Human Interface Guidelines so it looks and behaves like the rest of Plasma. It is distributed as a Flatpak.
+It talks to Gmail through Google's own Gmail API, the way Mimestream does on macOS, and follows KDE's Human Interface Guidelines so it looks and behaves like the rest of Plasma. Flatpak distribution is planned.
 
-> **Status:** early development. The design is done and the mail engine has a working prototype, but there is no app to install yet.
+> **Status:** The Qt 6 prototype reads one Gmail account, syncs in the background while open, and supports Archive and Undo. There is no installable Flatpak yet.
 
-## What Layang does
+## Run the prototype on Linux
+
+Use Rust via rustup, Qt 6 Quick and WebEngine, Kirigami 6 and a running Secret Service keyring. See [.agents/setup](.agents/setup) for the Debian 13 packages. Set `LAYANG_GOOGLE_CLIENT_ID` and `LAYANG_GOOGLE_CLIENT_SECRET` for a Google Desktop OAuth client with Gmail API access.
+
+```sh
+cargo run --bin gmail -- signin
+cargo run --bin layang
+```
+
+Sign in once per development profile. The shell and CLI share the cache under `$XDG_DATA_HOME/layang-dev` (normally `~/.local/share/layang-dev`). Archive (`E`) changes the real Gmail conversation. Use `Ctrl+Z` within eight seconds to undo it. Use `J` and `K` to move through conversations and `F5` to refresh.
+
+## Planned features
 
 - **Reads, sends and organises your Gmail.** A sidebar with your accounts, a combined inbox, Gmail's categories and labels; a list of conversations in the middle; the open conversation on the right.
 - **Works with several Gmail accounts** side by side, with one combined inbox.

@@ -240,6 +240,10 @@ fn history_replay_builds_threads_and_an_interrupted_run_resumes_from_the_saved_c
     assert_eq!(rows.len(), 1, "t2 was archived by record 104, t3's only message was deleted");
     assert_eq!((rows[0].subject.as_str(), rows[0].time, rows[0].msg_count, rows[0].unread), ("t1", 1_000, 2, true));
     assert_eq!(db.view(A, "SENT"), vec![("t1".to_owned(), 2_000)]);
+    let headers = db.reader.conversation(A, rows[0].thread).unwrap();
+    assert_eq!(headers.iter().map(|m| m.gm_id.as_str()).collect::<Vec<_>>(), ["m1", "m2"]);
+    assert!(db.reader.thread_labels(A, rows[0].thread).unwrap().contains("SENT"));
+    assert_eq!(db.reader.label_counts(A).unwrap()[INBOX], (1, 1));
     let inbox = db.reader.count(A, View::Inbox).unwrap();
     assert_eq!((inbox.threads, inbox.unread), (1, 1));
     // No category labels at all, so Primary is the whole Inbox.
@@ -395,6 +399,10 @@ fn unified_pages_merge_accounts_in_order_and_continue_from_the_cursor_without_ga
     let all: Vec<String> = first.iter().chain(&rest).map(|r| r.subject.clone()).collect();
     // Within the tie, the higher thread key (inserted later, account 2) comes first.
     assert_eq!(all, ["1-5000", "2-4000", "2-3000", "1-3000", "2-2000", "1-1000"]);
+    let middle = db.reader.page_at(A, INBOX, 1, 1).unwrap();
+    assert_eq!(middle[0].subject, "1-3000");
+    assert_eq!(db.reader.page_at(A, INBOX, 4, 1).unwrap().len(), 0);
+    assert_eq!(db.reader.conversation(b, middle[0].thread).unwrap().len(), 0);
     assert!(db.reader.page_plan().unwrap().contains("USING PRIMARY KEY"), "{}", db.reader.page_plan().unwrap());
 }
 

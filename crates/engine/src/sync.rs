@@ -166,9 +166,9 @@ impl Request {
     #[must_use]
     pub fn path(&self) -> String {
         match self {
-            Request::Profile => "profile?fields=historyId".to_owned(),
+            Request::Profile => "profile?fields=historyId,emailAddress".to_owned(),
             Request::Watch { .. } => "watch?fields=expiration".to_owned(),
-            Request::LabelsList => "labels?fields=labels(id)".to_owned(),
+            Request::LabelsList => "labels?fields=labels(id,name,type,labelListVisibility)".to_owned(),
             Request::ThreadsList { filter, max, page_token } => format!(
                 "threads?{}&maxResults={max}&fields=threads(id),nextPageToken{}",
                 filter.param(),

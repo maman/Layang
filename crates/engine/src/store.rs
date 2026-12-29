@@ -49,7 +49,7 @@ const DONE: i64 = 2;
 /// How long an acknowledged op stays undoable, longer than any undo notification.
 const UNDO_WINDOW_MS: i64 = 60_000;
 /// How long the dispatcher waits so ops on one account coalesce.
-const COALESCE_MS: i64 = 250;
+pub const COALESCE_MS: u32 = 250;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -342,7 +342,7 @@ impl Writer {
                     tx.execute(
                         "INSERT INTO pending_op (account_key, thread_key, payload, state, not_before, attempts)
                          VALUES (?1, ?2, ?3, ?4, ?5, 0)",
-                        params![account.0, thread.0, encode_change(&change), QUEUED, now + COALESCE_MS],
+                        params![account.0, thread.0, encode_change(&change), QUEUED, now + i64::from(COALESCE_MS)],
                     )?;
                     op_id = Some(OpId(tx.last_insert_rowid()));
                 }
@@ -760,6 +760,66 @@ impl Reader {
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         conn.execute_batch("PRAGMA cache_size = -1024;")?;
         Ok(Reader { conn })
+    }
+
+    /// A scrollbar jump needs an index position, not every thread before it.
+    pub fn page_at(&self, account: AccountKey, label: &str, offset: u32, limit: usize) -> Result<Vec<ThreadRow>> {
+        let after = if offset == 0 {
+            None
+        } else {
+            let cursor = self
+                .conn
+                .query_row(
+                    "SELECT sort_ts, thread_key FROM thread_label WHERE account_key=?1 AND label_id=?2
+                 ORDER BY sort_ts DESC, thread_key DESC LIMIT 1 OFFSET ?3",
+                    params![account.0, label, offset - 1],
+                    |r| Ok(PageCursor { sort_ts: r.get(0)?, thread: ThreadKey(r.get(1)?) }),
+                )
+                .optional()?;
+            if cursor.is_none() {
+                return Ok(Vec::new());
+            }
+            cursor
+        };
+        self.page(account, label, after, limit)
+    }
+
+    /// Cached thread and unread totals, including ordinary Gmail labels.
+    pub fn label_counts(&self, account: AccountKey) -> Result<BTreeMap<String, (i64, i64)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT label_id, count(*), sum(unread) FROM thread_label JOIN thread USING(thread_key)
+             WHERE thread_label.account_key=?1 GROUP BY label_id",
+        )?;
+        let rows = stmt.query_map([account.0], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn thread_labels(&self, account: AccountKey, thread: ThreadKey) -> Result<Labels> {
+        let mut stmt =
+            self.conn.prepare_cached("SELECT label_id FROM thread_label WHERE account_key=?1 AND thread_key=?2")?;
+        let rows = stmt.query_map([account.0, thread.0], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Chronological headers for the reading pane. Bodies are loaded independently.
+    pub fn conversation(&self, account: AccountKey, thread: ThreadKey) -> Result<Vec<MessageMeta>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT gm_id, gm_thread_id, internal_ts, from_name, m.subject, m.snippet, labels_visible
+             FROM message m JOIN thread USING(thread_key) WHERE m.account_key=?1 AND thread_key=?2
+             ORDER BY internal_ts, msg_key",
+        )?;
+        let rows = stmt.query_map([account.0, thread.0], |r| {
+            Ok(MessageMeta {
+                gm_id: r.get(0)?,
+                gm_thread_id: r.get(1)?,
+                internal_ts: r.get(2)?,
+                from: r.get(3)?,
+                subject: r.get(4)?,
+                snippet: r.get(5)?,
+                labels: decode_labels(&r.get::<_, String>(6)?),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// One keyset page of a view or label, newest first, starting after `after`.
