@@ -9,8 +9,11 @@ ListView {
     required property var folders
     required property color secondary
     required property double selectedThread
+    property var selectedIds: []
+    readonly property bool multi: selectedIds.length > 0
     signal chosen(var row)
-    readonly property int rowHeight: 5.5 * Kirigami.Units.gridUnit
+    signal toggleRequested(var row)
+    readonly property int rowHeight: 6 * Kirigami.Units.gridUnit
     property var pages: ({})
     property int pendingIndex: -1
     property int cursor: -1
@@ -102,11 +105,51 @@ ListView {
     Keys.onReturnPressed: choose(Math.max(0, cursor))
     QQC.ScrollBar.vertical: QQC.ScrollBar {}
 
-    QQC.Label {
-        anchors.centerIn: parent
-        visible: !list.count
-        text: list.ready ? qsTr("No conversations") : qsTr("Loading…")
-        color: list.secondary
+    component Skeleton: Item {
+        id: skeleton
+        required property int index
+        readonly property color shade: Qt.alpha(Kirigami.Theme.textColor, 0.09)
+        width: list.width
+        height: list.rowHeight
+        Rectangle {
+            x: 18
+            y: 10
+            width: 32
+            height: 32
+            radius: 16
+            color: skeleton.shade
+        }
+        Column {
+            id: bars
+            x: 60
+            y: 15
+            width: parent.width - x - 16
+            spacing: 9
+            Repeater {
+                model: [48 + (skeleton.index * 17) % 30, 78 - (skeleton.index * 11) % 22,
+                        66 + (skeleton.index * 7) % 24]
+                Rectangle {
+                    required property int modelData
+                    width: bars.width * modelData / 100
+                    height: 10
+                    radius: 5
+                    color: skeleton.shade
+                }
+            }
+            Rectangle {
+                width: 64
+                height: 16
+                radius: 4
+                color: skeleton.shade
+            }
+        }
+    }
+
+    Column {
+        Repeater {
+            model: !list.count && !list.ready ? Math.ceil(list.height / list.rowHeight) : 0
+            Skeleton {}
+        }
     }
 
     delegate: QQC.AbstractButton {
@@ -114,45 +157,81 @@ ListView {
         required property int index
         readonly property var row: list.rowAt(index)
         readonly property bool loaded: !!row
-        readonly property bool selected: loaded && list.selectedThread === row.thread
+        readonly property bool selected: loaded && (list.multi ? list.selectedIds.includes(row.thread)
+                                                              : list.selectedThread === row.thread)
         readonly property bool unread: loaded && row.unread
         readonly property var tags: loaded ? list.folders.filter(f => !f.icon && row.labels.includes(f.name)) : []
         width: list.width
         height: list.rowHeight
+        clip: true
         enabled: loaded
         activeFocusOnTab: false
         hoverEnabled: true
         Accessible.name: loaded ? row.participants + ": " + row.subject : ""
-        onClicked: list.choose(index)
+        onClicked: list.multi ? list.toggleRequested(row) : list.choose(index)
         background: Rectangle {
             anchors.fill: parent
-            anchors.margins: 2
-            anchors.leftMargin: 6
-            anchors.rightMargin: 6
-            radius: 5
             color: Qt.alpha(Kirigami.Theme.highlightColor, cell.selected ? 0.22 : cell.hovered ? 0.09 : 0)
             border.color: cell.selected ? Kirigami.Theme.highlightColor : "transparent"
         }
-        QQC.Label {
+        Skeleton {
+            index: cell.index
             visible: !cell.loaded
-            anchors.centerIn: parent
-            text: qsTr("Loading…")
-            color: list.secondary
+        }
+        Rectangle {
+            visible: !!cell.row?.accountColor
+            x: 9
+            y: 11
+            width: 3
+            height: cell.height - 2 * y
+            radius: 2
+            color: cell.row?.accountColor || "transparent"
+        }
+        MouseArea {
+            anchors.fill: parent
+            onPressAndHold: list.toggleRequested(cell.row)
+            onClicked: mouse => {
+                if (mouse.modifiers & Qt.ControlModifier)
+                    list.toggleRequested(cell.row)
+                else
+                    cell.click()
+            }
+        }
+        QQC.CheckBox {
+            id: check
+            visible: cell.loaded && list.multi
+            x: 18
+            padding: 0
+            anchors.verticalCenter: parent.verticalCenter
+            checked: cell.selected
+            nextCheckState: () => check.checkState
+            Accessible.name: cell.Accessible.name
+            onClicked: list.toggleRequested(cell.row)
         }
         Avatar {
             id: avatar
             visible: cell.loaded
-            x: 18
+            x: check.visible ? check.x + check.width + 10 : 18
             y: 10
             size: 32
             name: cell.row?.participants ?? ""
+        }
+        QQC.Label {
+            id: star
+            visible: !!cell.row?.starred
+            anchors.right: parent.right
+            anchors.rightMargin: 16
+            anchors.verticalCenter: parent.verticalCenter
+            text: "★"
+            color: Kirigami.Theme.neutralTextColor
+            font.pixelSize: 17
         }
         ColumnLayout {
             anchors.left: avatar.right
             anchors.leftMargin: 10
             anchors.right: parent.right
-            anchors.rightMargin: 17
-            anchors.verticalCenter: parent.verticalCenter
+            anchors.rightMargin: star.visible ? star.width + 26 : 16
+            anchors.top: avatar.top
             spacing: 1
             visible: cell.loaded
             RowLayout {
@@ -201,29 +280,22 @@ ListView {
                 maximumLineCount: 1
                 font.bold: cell.unread
             }
-            RowLayout {
+            QQC.Label {
                 Layout.fillWidth: true
-                QQC.Label {
-                    Layout.fillWidth: true
-                    textFormat: Text.PlainText
-                    text: cell.row?.snippet ?? ""
-                    elide: Text.ElideRight
-                    maximumLineCount: 1
-                    color: list.secondary
-                    font.pixelSize: 13
-                }
-                QQC.Label {
-                    visible: !!cell.row?.starred
-                    text: "★"
-                    color: "#ff8100"
-                    font.pixelSize: 15
-                }
+                textFormat: Text.PlainText
+                text: cell.row?.snippet ?? ""
+                elide: Text.ElideRight
+                maximumLineCount: 1
+                color: list.secondary
+                font.pixelSize: 13
             }
             LabelChips {
-                visible: cell.tags.length > 0
+                visible: woken || labels.length > 0 || attachment.length > 0
                 Layout.fillWidth: true
-                Layout.topMargin: 2
+                Layout.topMargin: 5
                 labels: cell.tags
+                woken: !!cell.row?.woken
+                attachment: cell.row?.attachment ?? ""
             }
         }
     }

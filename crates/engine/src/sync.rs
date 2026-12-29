@@ -139,7 +139,7 @@ pub enum Request {
 /// Base of every Gmail API path.
 pub const GMAIL_BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me/";
 
-const METADATA: &str = "format=metadata&metadataHeaders=From&metadataHeaders=Subject";
+const METADATA: &str = "format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=List-Id&metadataHeaders=Authentication-Results";
 const MESSAGE_FIELDS: &str = "id,threadId,labelIds,snippet,internalDate,payload/headers";
 
 fn page(token: Option<&String>) -> String {
@@ -332,12 +332,35 @@ fn meta(m: GmailMessage) -> Result<MessageMeta, SyncError> {
     let header = |name: &str| {
         m.payload.headers.iter().find(|h| h.name.eq_ignore_ascii_case(name)).map_or_default(|h| h.value.clone())
     };
+    // Only the first result can describe Gmail's delivery hop. A failed SPF or DKIM
+    // check alone doesn't mean DMARC failed, and absence is not a failure.
+    let auth = header("Authentication-Results").to_ascii_lowercase();
+    let mut results = auth.split(';');
+    let failed_sender_domain = if results.next().map(str::trim) == Some("mx.google.com") {
+        results.find_map(|result| {
+            let mut fields = result.split_ascii_whitespace();
+            if fields.next()? != "dmarc=fail" {
+                return None;
+            }
+            let domain = fields.find_map(|field| field.strip_prefix("header.from="))?;
+            (!domain.is_empty()
+                && domain.len() <= 253
+                && domain.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-')))
+            .then(|| domain.to_owned())
+        })
+    } else {
+        None
+    };
     Ok(MessageMeta {
+        failed_sender_domain,
         internal_ts: m
             .internal_date
             .parse()
             .map_err(|_| SyncError::Decode(format!("internalDate {:?}", m.internal_date)))?,
         from: header("From"),
+        to: header("To"),
+        cc: header("Cc"),
+        mailing_list: !header("List-Id").is_empty(),
         subject: header("Subject"),
         gm_id: m.id,
         gm_thread_id: m.thread_id,
@@ -350,12 +373,13 @@ fn meta(m: GmailMessage) -> Result<MessageMeta, SyncError> {
 ///
 /// `getProfile` runs first, so its history id predates everything fetched after it, and
 /// incremental sync from that cursor replays whatever arrives meanwhile. Messages reach the
-/// store in batches of at most 100, each carrying that cursor. Returns it and the units spent.
+/// store with the completed and total thread counts. Only the final batch advances the
+/// cursor, so an interrupted first download can restart. Returns it and the units spent.
 pub fn bootstrap(
     account: AccountKey,
     threads: u32,
     fetch: &mut impl FnMut(&Request) -> Result<String, ApiError>,
-    emit: &mut impl FnMut(SyncBatch) -> Result<(), StoreError>,
+    emit: &mut impl FnMut(SyncBatch, usize, usize) -> Result<(), StoreError>,
 ) -> Result<(HistoryId, u32), SyncError> {
     let mut units = 0;
     let mut call = |req: Request| {
@@ -370,7 +394,8 @@ pub fn bootstrap(
         page_token: None,
     })?)?;
     let mut changes = Vec::new();
-    for t in list.threads {
+    let total = list.threads.len();
+    for (index, t) in list.threads.into_iter().enumerate() {
         let body = match call(Request::ThreadGet { id: t.id }) {
             Err(SyncError::Api(ApiError::NotFound)) => continue,
             other => other?,
@@ -379,12 +404,13 @@ pub fn bootstrap(
         for m in thread.messages {
             changes.push(HistoryChange::Added(meta(m)?));
         }
-        if changes.len() >= 100 {
-            emit(SyncBatch { account, changes: std::mem::take(&mut changes), cursor: Some(cursor) })
+        let done = index + 1;
+        if done < total && (done == 1 || done % 5 == 0 || changes.len() >= 100) {
+            emit(SyncBatch { account, changes: std::mem::take(&mut changes), cursor: None }, done, total)
                 .map_err(SyncError::Store)?;
         }
     }
-    emit(SyncBatch { account, changes, cursor: Some(cursor) }).map_err(SyncError::Store)?;
+    emit(SyncBatch { account, changes, cursor: Some(cursor) }, total, total).map_err(SyncError::Store)?;
     Ok((cursor, units))
 }
 

@@ -1,9 +1,48 @@
 <RCC>
   <qresource prefix="/">
     <file>qml/Main.qml</file>
+    <file>qml/Onboarding.qml</file>
+    <file>qml/OnboardingProgress.qml</file>
+    <file>qml/OnboardingWarningIcon.svg</file>
+    <file>qml/Layang16.svg</file>
+    <file>qml/Sidebar.qml</file>
+    <file>qml/EmptyView.qml</file>
+    <file>qml/SyncBanner.qml</file>
     <file>qml/Avatar.qml</file>
     <file>qml/LabelChips.qml</file>
     <file>qml/ThreadList.qml</file>
     <file>qml/Reader.qml</file>
+    <file>qml/MailDialogs.qml</file>
+    <file>qml/MailDialogsBackground.qml</file>
+    <file>qml/MailDialogsButton.qml</file>
+    <file>qml/MailDialogsCheckIndicator.qml</file>
+    <file>qml/MailDialogsEditLabel.qml</file>
+    <file>qml/MailDialogsFieldRow.qml</file>
+    <file>qml/MailDialogsHeader.qml</file>
+    <file>qml/MailDialogsHighlightText.qml</file>
+    <file>qml/MailDialogsLabelChooser.qml</file>
+    <file>qml/MailDialogsMove.qml</file>
+    <file>qml/MailDialogsPrompt.qml</file>
+    <file>qml/MailDialogsSnooze.qml</file>
+    <file>qml/MailDialogsSwitch.qml</file>
+    <file>qml/SettingsWindow.qml</file>
+    <file>qml/SettingsCard.qml</file>
+    <file>qml/SettingsSectionHeader.qml</file>
+    <file>qml/SettingsSwitchDelegate.qml</file>
+    <file>qml/SettingsGeneralPage.qml</file>
+    <file>qml/SettingsAccountsPage.qml</file>
+    <file>qml/SettingsComposingPage.qml</file>
+    <file>qml/SettingsNotificationsPage.qml</file>
+    <file>qml/SettingsSyncPage.qml</file>
+    <file>qml/SettingsDriveDialog.qml</file>
+    <file>qml/SettingsFilterDialog.qml</file>
+    <file>qml/SettingsSignatureDialog.qml</file>
+    <file>qml/SettingsAboutPage.qml</file>
+    <file>qml/SettingsAboutWindow.qml</file>
+    <file>qml/ComposeWindow.qml</file>
+    <file>qml/ComposeInline.qml</file>
+    <file>qml/ComposeForm.qml</file>
+    <file>qml/ComposeSchedule.qml</file>
+    <file>qml/ComposeSending.qml</file>
   </qresource>
 </RCC>

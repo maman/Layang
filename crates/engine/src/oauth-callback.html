@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{{TITLE}}</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --fg: #232629;
+  --dim: #707d8a;
+  --positive: #27ae60;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141618;
+    --fg: #fcfcfc;
+    --dim: #a1a9b1;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; }
+body {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: "Noto Sans", system-ui, sans-serif;
+  font-size: 13.33px;
+  line-height: 1.4;
+  text-align: center;
+  -webkit-font-smoothing: antialiased;
+}
+.card {
+  max-width: 420px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.card > svg {
+  display: block;
+  flex: none;
+  width: 64px;
+  height: 64px;
+}
+h1 {
+  margin: 6px 0 0;
+  font-size: 22px;
+  font-weight: 400;
+  line-height: 1.3;
+}
+.ok { color: var(--positive); }
+p { margin: 0; color: var(--dim); }
+p strong { color: var(--fg); font-weight: 700; }
+.small { font-size: 12.5px; }
+.local { margin-top: 10px; opacity: .8; }
+</style>
+</head>
+<body>
+<main class="card">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="64" height="64">
+  <title>Layang</title>
+  <defs>
+    <linearGradient id="flap" x1="24" y1="10" x2="24" y2="27" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#e3f3fb"/>
+      <stop offset="1" stop-color="#a8d8ef"/>
+    </linearGradient>
+    <clipPath id="env"><rect x="4" y="10" width="40" height="28" rx="2.5"/></clipPath>
+  </defs>
+  <rect x="4" y="11.5" width="40" height="28" rx="2.5" fill="#232629" opacity=".14"/>
+  <g clip-path="url(#env)">
+    <rect x="4" y="10" width="40" height="28" fill="#1d99f3"/>
+    <path d="M4 38L24 23 44 38z" fill="#3daee9"/>
+    <path d="M4 10L24 28.4 44 10z" fill="#13649d" opacity=".3"/>
+    <path d="M4 10L24 26.5 44 10z" fill="url(#flap)"/>
+  </g>
+  <g transform="translate(0 .7)" fill="#232629" opacity=".18"><circle cx="24" cy="26.2" r="4.6"/><circle cx="27.82" cy="26.97" r="2.0"/><circle cx="25.79" cy="29.32" r="2.3"/><circle cx="22.67" cy="30.08" r="1.8"/><circle cx="20.83" cy="28.11" r="2.2"/><circle cx="20.25" cy="24.80" r="1.9"/><circle cx="22.56" cy="22.90" r="2.3"/><circle cx="25.92" cy="22.58" r="1.7"/><circle cx="27.36" cy="24.43" r="2.0"/></g>
+  <g fill="#da4453"><circle cx="24" cy="26.2" r="4.6"/><circle cx="27.82" cy="26.97" r="2.0"/><circle cx="25.79" cy="29.32" r="2.3"/><circle cx="22.67" cy="30.08" r="1.8"/><circle cx="20.83" cy="28.11" r="2.2"/><circle cx="20.25" cy="24.80" r="1.9"/><circle cx="22.56" cy="22.90" r="2.3"/><circle cx="25.92" cy="22.58" r="1.7"/><circle cx="27.36" cy="24.43" r="2.0"/></g>
+  <circle cx="24" cy="26.2" r="3.4" fill="#c4303f" stroke="#ad2534" stroke-width=".7"/>
+  <g transform="translate(21.5 27.4) scale(.004 -.004) translate(-78 0)">
+    <path d="M280 0Q184 5 131.0 47.0Q78 89 78 173V344Q78 546 262 546Q366 546 415 469Q464 546 567 546Q745 546 745 349V190Q745 122 813 122H856Q925 122 925 190V344Q925 546 1124 546Q1326 546 1326 349V0H1195V350Q1195 426 1126 426Q1056 426 1056 347V192Q1056 0 852 0H818Q614 0 614 192V350Q614 426 547 426Q479 426 479 347V0H349V350Q349 426 279 426Q209 426 209 347V178Q209 105 299 93Z" fill="#f0a3ab" opacity=".55" transform="translate(0 -45)"/>
+    <path d="M280 0Q184 5 131.0 47.0Q78 89 78 173V344Q78 546 262 546Q366 546 415 469Q464 546 567 546Q745 546 745 349V190Q745 122 813 122H856Q925 122 925 190V344Q925 546 1124 546Q1326 546 1326 349V0H1195V350Q1195 426 1126 426Q1056 426 1056 347V192Q1056 0 852 0H818Q614 0 614 192V350Q614 426 547 426Q479 426 479 347V0H349V350Q349 426 279 426Q209 426 209 347V178Q209 105 299 93Z" fill="#8e1b28"/>
+  </g>
+  <path d="M21.6 24.2a2.8 2.8 0 0 1 1.8-1" fill="none" stroke="#f0a3ab" stroke-width=".8" stroke-linecap="round"/>
+</svg>
+<h1>{{HEADING}}</h1>
+<p><strong>You can close this tab and return to the app.</strong></p>
+<p class="small">{{DETAIL}}</p>
+<p class="small local">This page comes from Layang on your own computer.</p>
+</main>
+</body>
+</html>

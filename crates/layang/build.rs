@@ -1,15 +1,19 @@
 fn main() {
     #[cfg(feature = "desktop")]
-    cxx_qt_build::CxxQtBuilder::new()
-        .qt_module("Gui")
-        .qt_module("Widgets")
-        .qt_module("Qml")
-        .qt_module("Quick")
-        .qt_module("WebEngineCore")
-        .qt_module("WebEngineQuick")
-        .file("src/gmail/desktop.rs")
-        .qrc("mail.qrc")
-        .include_dir("src")
-        .cpp_file("src/shell.cpp")
-        .build();
+    {
+        let mut builder =
+            cxx_qt_build::CxxQtBuilder::new().qt_module("Gui").qt_module("Widgets").qt_module("Qml").qt_module("Quick");
+        // The Flatpak BaseApp installs WebEngine outside qmake's QT_INSTALL_LIBS.
+        if std::path::Path::new("/app/include/QtWebEngineQuick").is_dir() {
+            builder = builder.include_dir("/app/include");
+            println!("cargo::rustc-link-search=/app/lib");
+            for module in ["QtWebEngineCore", "QtWebEngineQuick"] {
+                builder = builder.include_dir(format!("/app/include/{module}"));
+                println!("cargo::rustc-link-lib=Qt6{}", &module[2..]);
+            }
+        } else {
+            builder = builder.qt_module("WebEngineCore").qt_module("WebEngineQuick");
+        }
+        builder.file("src/gmail/desktop.rs").qrc("mail.qrc").include_dir("src").cpp_file("src/shell.cpp").build();
+    }
 }

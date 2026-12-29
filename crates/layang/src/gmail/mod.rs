@@ -46,7 +46,7 @@ pub fn cli() -> ExitCode {
         Some("watch") => watch::run(),
         #[cfg(target_os = "linux")]
         Some("unregister-push") => Session::open().and_then(push::unregister),
-        Some("sync") => Session::open().and_then(|mut s| s.sync(u32::try_from(num(1, 50)).unwrap_or(50))),
+        Some("sync") => Session::open().and_then(|mut s| s.sync(u32::try_from(num(1, 50)).unwrap_or(50), |_, _| {})),
         Some("resync") => Session::open().and_then(|mut s| s.resync()),
         Some("backfill") => Session::open().and_then(|mut s| s.backfill(num(1, 3))),
         Some("bodies") => {
@@ -138,13 +138,31 @@ fn signin() -> Result<(), String> {
     let url_file = dir.join("auth-url");
     write_private(&url_file, &auth.url)?;
     println!("open the URL in {} in a browser on this machine; waiting up to 15 minutes", url_file.display());
-    let result = auth.finish(&http, &client, Duration::from_mins(15));
+    let result = auth.finish(&http, &client, Duration::from_mins(15), |signed| save_account(&dir, signed));
     let _ = fs::remove_file(&url_file);
     let signed_in = result.map_err(err)?;
-    Vault::open().map_err(err)?.save(&signed_in.sub, &signed_in.refresh_token).map_err(err)?;
-    drop(signed_in.refresh_token);
-    fs::write(dir.join("account"), &signed_in.sub).map_err(err)?;
     println!("signed in as {}; refresh token saved in the credential store", mask(&signed_in.email));
+    Ok(())
+}
+
+fn save_account(dir: &std::path::Path, signed: &oauth::SignedIn) -> Result<(), oauth::OAuthError> {
+    use oauth::OAuthError::{Storage, WrongAccount};
+    let path = dir.join("account");
+    let new = match fs::read_to_string(&path) {
+        Ok(sub) if sub.trim() == signed.sub => false,
+        Ok(_) => return Err(WrongAccount),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if dir.join("mail.db").try_exists()? || dir.join("refresh-token").try_exists()? {
+                return Err(WrongAccount);
+            }
+            true
+        }
+        Err(_) => return Err(Storage),
+    };
+    Vault::open().and_then(|vault| vault.save(&signed.sub, &signed.refresh_token)).map_err(|_| Storage)?;
+    if new {
+        fs::write(path, &signed.sub).map_err(|_| Storage)?;
+    }
     Ok(())
 }
 
@@ -188,6 +206,8 @@ struct Gmail {
     started: Instant,
     priority: Priority,
     calls: u32,
+    // Keep the typed cause even when dispatch converts a failure into a journal retry.
+    failure: Option<ApiError>,
     timing: Option<SyncTiming>,
 }
 
@@ -217,6 +237,11 @@ impl Gmail {
                 res.ok()
             },
         );
+        if let Err(error) = response
+            && error != ApiError::NotFound
+        {
+            self.failure = Some(error);
+        }
         if let (Some(timing), Some(start)) = (&mut self.timing, started) {
             match req {
                 Request::HistoryList { .. } => timing.history += start.elapsed(),
@@ -232,16 +257,18 @@ impl Gmail {
 struct Session {
     gmail: Gmail,
     store: Arc<Store>,
-    events: Receiver<StoreEvent>,
+    events: Option<Receiver<StoreEvent>>,
     reader: Reader,
     new_mail: Option<i64>,
 }
 
 impl Session {
     fn open() -> Result<Session, String> {
-        let client = client()?;
-        let dir = state_dir()?;
-        migrate_token_file(&dir, &client)?;
+        Self::connect(client()?, &state_dir()?)
+    }
+
+    fn connect(client: OAuthClient, dir: &std::path::Path) -> Result<Session, String> {
+        migrate_token_file(dir, &client)?;
         let sub = fs::read_to_string(dir.join("account")).map_err(|_| "not signed in; run `gmail signin`")?;
         let http = Http::new().map_err(err)?;
         let db = dir.join("mail.db");
@@ -257,14 +284,19 @@ impl Session {
             started: Instant::now(),
             priority: Priority::Incremental,
             calls: 0,
+            failure: None,
             timing: None,
         };
-        Ok(Session { gmail, store: Arc::new(store), events, reader, new_mail: None })
+        Ok(Session { gmail, store: Arc::new(store), events: Some(events), reader, new_mail: None })
     }
 
-    fn sync(&mut self, threads: u32) -> Result<(), String> {
+    fn sync(&mut self, threads: u32, mut progress: impl FnMut(usize, usize)) -> Result<(), String> {
         let store = &self.store;
-        let mut emit = |batch| store.apply_sync(batch);
+        let mut emit = |batch, done, total| {
+            store.apply_sync(batch)?;
+            progress(done, total);
+            Ok(())
+        };
         let before = self.gmail.calls;
         reset_peak();
         let base = live_bytes();
@@ -459,7 +491,7 @@ impl Session {
         println!("1. {on:?} journaled as op {}; visible now: {}", op.0, self.starred(t)?);
         wait();
         self.flush_ops()?;
-        self.sync(50)?;
+        self.sync(50, |_, _| {})?;
         println!("   after the history echo: {}", self.starred(t)?);
 
         let op = self.store.intent(ACCOUNT, t, off.clone(), now_ms()).map_err(err)?.ok_or("no op")?;
@@ -481,7 +513,7 @@ impl Session {
         let _ = op;
         wait();
         self.flush_ops()?;
-        self.sync(50)?;
+        self.sync(50, |_, _| {})?;
         let now = self.starred(t)?;
         println!("4. back to the start: starred {now} (was {was}); pending {}", self.pending()?);
         if now == was { Ok(()) } else { Err("the thread did not return to its starting state".into()) }
@@ -492,7 +524,7 @@ impl Session {
     }
 
     fn report(&self) -> Result<(), String> {
-        let changes = self.events.try_iter().count();
+        let changes = self.events.as_ref().map_or(0, |events| events.try_iter().count());
         let inbox = self.reader.count(ACCOUNT, View::Inbox).map_err(err)?;
         let primary = self.reader.count(ACCOUNT, View::Primary).map_err(err)?;
         let t = Instant::now();

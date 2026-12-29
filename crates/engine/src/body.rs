@@ -2,12 +2,15 @@
 //! decode the charset, sanitize HTML with ammonia, and compress for storage.
 
 use std::fmt;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use serde::Deserialize;
 
 use crate::model::{AttachmentMeta, BodyRow};
+
+mod css;
 
 /// Gmail's base64url, which may or may not be padded.
 const B64: GeneralPurpose = GeneralPurpose::new(
@@ -200,13 +203,29 @@ pub fn decode_text(bytes: &[u8], charset: &str) -> (String, bool) {
     }
 }
 
-/// Reduces mail HTML to an allowlist: no scripts, forms, `<base>`, `<style>`, or meta refresh;
-/// inline styles and layout attributes kept; `cid:` references rewritten to `mail://att/`.
+/// An inert HTML fragment with safe inline formatting and local `cid:` images only.
 #[must_use]
 pub fn sanitize(html: &str) -> String {
+    fragment(html, Arc::default())
+}
+
+fn fragment(html: &str, colors: Arc<css::Colors>) -> String {
+    // Ammonia parses fragments, so a document's body tag (including its colours)
+    // would disappear. Treat it as a container *before* running the allowlist.
+    let mut source = html.to_owned();
+    for (i, _) in html.match_indices('<') {
+        let start = i + 1 + usize::from(html[i + 1..].starts_with('/'));
+        if html.get(start..start + 4).is_some_and(|s| s.eq_ignore_ascii_case("body"))
+            && html.as_bytes().get(start + 4).is_some_and(|c| c.is_ascii_whitespace() || *c == b'>')
+        {
+            source.replace_range(start..start + 4, "main");
+        }
+    }
     let mut b = ammonia::Builder::default();
-    b.add_tags(["font", "center"])
+    b.add_tags(["font", "center", "main"])
         .add_generic_attributes([
+            "class",
+            "id",
             "style",
             "width",
             "height",
@@ -218,16 +237,48 @@ pub fn sanitize(html: &str) -> String {
             "cellspacing",
         ])
         .add_tag_attributes("font", ["color", "face", "size"])
-        .add_url_schemes(["cid", "mail"])
-        .attribute_filter(|_, attr, value| {
-            if (attr == "src" || attr == "background")
-                && let Some(cid) = value.strip_prefix("cid:")
-            {
-                return Some(format!("mail://att/{cid}").into());
+        .url_schemes(["cid", "http", "https", "mailto", "tel"].into())
+        .url_relative(ammonia::UrlRelative::Deny)
+        .attribute_filter(move |tag, attr, value| match attr {
+            "src" => {
+                let (scheme, cid) = value.split_once(':')?;
+                if tag == "img" && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) {
+                    // Discard host, query and tracking parameters. Keep only a short image filename.
+                    let url = ammonia::Url::parse(value).ok()?;
+                    let name = url.path_segments()?.next_back().unwrap_or_default();
+                    let name = if name.len() <= 64
+                        && name.contains('.')
+                        && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                    {
+                        name
+                    } else {
+                        ""
+                    };
+                    return Some(format!("mail://blocked/{name}").into());
+                }
+                (scheme.eq_ignore_ascii_case("cid")
+                    && !cid.is_empty()
+                    && !cid.contains(['/', '\\', '?', '#', '%'])
+                    && !matches!(cid, "." | ".."))
+                .then(|| format!("mail://att/{cid}").into())
             }
-            Some(value.into())
+            "id" if value.eq_ignore_ascii_case("m-body") => None,
+            "style" => colors.declarations(value, false).map(Into::into),
+            "bgcolor" | "color" => colors.legacy(tag, attr, value).map(Into::into),
+            _ => Some(value.into()),
         });
-    b.clean(html).to_string()
+    // Leave no fetchable source. Chromium renders the fallback even with scripts disabled.
+    b.clean(&source)
+        .to_string()
+        .replace(r#" src="mail://blocked/""#, r#" data-blocked-image="" alt="Image blocked""#)
+        .replace(r#" src="mail://blocked/"#, r#" data-blocked-image="" alt="Image blocked: "#)
+}
+
+fn message_html(html: &str) -> String {
+    let colors = Arc::new(css::Colors::default());
+    let fragment = fragment(html, Arc::clone(&colors));
+    let styles = colors.styles(html);
+    format!(r#"{styles}<article id="m-body" class="m {}">{fragment}</article>"#, colors.mode())
 }
 
 /// Text for the search index: the plain part, or the HTML with tags and entities removed.
@@ -253,7 +304,7 @@ pub fn into_row(
     text: Option<String>,
     attachments: Vec<AttachmentMeta>,
 ) -> Result<BodyRow, BodyError> {
-    let clean = html.map(sanitize);
+    let clean = html.map(message_html);
     let index = index_text(text.as_deref(), clean.as_deref());
     let plain = text.unwrap_or_else(|| index.clone());
     let zip = |s: &str| zstd::encode_all(s.as_bytes(), 3).map_err(BodyError::Compress);
@@ -269,6 +320,71 @@ pub fn into_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_html_scopes_both_palettes_and_indexes_only_text() {
+        let input = r#"<style>body { background: white }
+            @media only screen and (prefers-color-scheme: DARK) {
+                body { background-color: #123 !important } .card, body p {color: rgb(230, 240, 250)}
+            }</style><style media="(prefers-color-scheme: light)">.card {color: navy}</style><p class="card">Sale</p>"#;
+        let row = into_row("1".into(), Some(input), None, vec![]).unwrap();
+        let html = String::from_utf8(zstd::decode_all(row.html_z.unwrap().as_slice()).unwrap()).unwrap();
+        assert_eq!(row.index_text, "Sale");
+        assert!(html.starts_with("<style>#m-body{background:white;}"));
+        assert!(html.contains("@media (prefers-color-scheme: dark){#m-body{background-color:#123 !important;}"));
+        assert!(html.contains("#m-body .card,#m-body p{color:rgb(230, 240, 250);}"));
+        assert!(html.contains("@media (prefers-color-scheme: light){#m-body .card{color:navy;}}"));
+        assert!(
+            html.ends_with(r#"</style><article id="m-body" class="m adaptive"><p class="card">Sale</p></article>"#)
+        );
+    }
+
+    #[test]
+    fn only_retained_colour_declarations_affect_mode() {
+        assert!(message_html("<body bgcolor=white>hi").starts_with("<style>#m-body{background-color:white;}</style>"));
+        for (html, mode) in [
+            (r#"<!--<style>p{color:red}</style>--><p title="background:black">color:red</p>"#, "none"),
+            ("<style>/* body{background:red} */@media(prefers-color-scheme:dark){p{padding:0}}</style>", "none"),
+            ("<style>@media(prefers-color-scheme:light){p{color:green}}</style>", "fg_only"),
+            ("<font color=red>hi</font>", "fg_only"),
+            ("<p style='color:#123;background:transparent'>hi</p>", "fg_only"),
+            ("<BODY bgcolor=white>hi</BODY>", "own_bg"),
+            ("<table bgcolor='#fff'></table>", "own_bg"),
+            ("<p style='color:red; BACKGROUND-COLOR: hsl(0 0% 80%)'>hi</p>", "own_bg"),
+        ] {
+            let result = message_html(html);
+            assert!(result.contains(&format!(r#"class="m {mode}""#)), "{result}");
+        }
+    }
+
+    #[test]
+    fn blocked_images_keep_a_filename_but_no_remote_address() {
+        let body = sanitize(
+            r#"<img src="https://track.example/a/banner.jpg?user=private"><img src="http://track.example/pixel"><img src="cid:logo">"#,
+        );
+        assert!(body.contains(r#"alt="Image blocked: banner.jpg""#));
+        assert!(body.contains(r#"alt="Image blocked""#));
+        assert!(body.contains("mail://att/logo"));
+        assert!(!body.contains("track.example") && !body.contains("private"));
+    }
+
+    #[test]
+    fn no_active_content_external_loads_or_unscoped_rules() {
+        let html = message_html(
+            r#"<style>@import 'https://example.org';
+            @font-face{font-family:evil;src:url(evil)} @keyframes evil {from{color:red}}
+            body + aside {background:red} .x {animation:evil 1s;transition:all 1s;background:u\72l(evil);padding:4px}
+            </style><div id="m-body" onclick="evil()" style="color:blue;background:url(evil);width:expression(evil)">
+            <script>evil()</script><img src="https://example.org" srcset="evil"><img src="//evil"><img src="cid:../evil">
+            <a href="javascript:evil()">link</a></div>"#,
+        );
+        assert!(html.starts_with(r#"<style>#m-body .x{padding:4px;}</style><article id="m-body" class="m fg_only">"#));
+        assert!(html.contains(r#"style="color:blue;""#));
+        assert_eq!(html.matches("id=\"m-body\"").count(), 1);
+        for bad in ["evil", "src", "example.org", "script", "onclick", "url(", "transition", "animation", "@"] {
+            assert!(!html.contains(bad), "{html}");
+        }
+    }
 
     #[test]
     fn full_payload_yields_first_html_and_text_parts_and_attachments_with_cid_rewritten() {

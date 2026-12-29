@@ -327,6 +327,10 @@ fn synthetic_message(i: usize) -> MessageMeta {
         gm_thread_id: format!("t{thread:015x}"),
         internal_ts: 1_700_000_000_000 + i64::try_from(i).unwrap_or(0) * 60_000,
         from: format!("Sender {} <sender{}@example.com>", thread % 997, thread % 997),
+        to: String::new(),
+        cc: String::new(),
+        mailing_list: false,
+        failed_sender_domain: None,
         subject: format!("Subject line for conversation number {thread}"),
         snippet: "Short preview text of the message body, about a hundred characters long, as Gmail returns it."
             .to_owned(),

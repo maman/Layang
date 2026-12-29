@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 
 use cxx_qt::{CxxQtThread, CxxQtType, Initialize, Threading};
 use cxx_qt_lib::QString;
-use engine::model::{Intent, OpId, ThreadKey};
+use engine::model::{INBOX, Intent, LabelChange, Labels, OpId, StoreEvent, ThreadKey, ThreadRow};
+use engine::oauth::{self, OAuthError};
 use engine::store::{Reader, Store};
-use engine::sync::{self, Request};
+use engine::sync::{self, ApiError, Request};
 use serde_json::{Value, json};
 
 use super::{ACCOUNT, Session, engine_heap, err, now_ms, state_dir};
@@ -33,15 +34,23 @@ mod ffi {
         #[qinvokable]
         fn page(self: &Mailbox, offset: u32);
         #[qinvokable]
+        fn select_all(self: &Mailbox);
+        #[qinvokable]
         fn open(self: &Mailbox, thread: i64);
         #[qinvokable]
         fn read(self: &Mailbox, id: &QString);
         #[qinvokable]
-        fn archive(self: &Mailbox, thread: i64);
+        fn change(self: &Mailbox, request: &QString);
+        #[qinvokable]
+        fn search(self: &Mailbox, query: &QString, server: bool);
         #[qinvokable]
         fn undo(self: &Mailbox, op: i64);
         #[qinvokable]
         fn refresh(self: &Mailbox);
+        #[qinvokable]
+        fn signin(self: Pin<&mut Mailbox>);
+        #[qinvokable]
+        fn cancel_auth(self: &Mailbox);
         fn document(self: &Mailbox, url: &QString) -> QString;
     }
     impl cxx_qt::Threading for Mailbox {}
@@ -49,19 +58,25 @@ mod ffi {
 }
 
 enum Command {
-    Folder(String),
+    Folder(String, u64),
+    Search(String, bool, u64),
+    Results(Vec<String>, u64),
     Page(u32),
+    SelectAll,
     Open(ThreadKey),
     Read(String, u64),
-    Archive(ThreadKey),
-    Undo(OpId),
+    Change(String),
+    Undo(i64),
+    SignedIn,
     Refresh,
     Reload,
 }
 
 #[derive(Default)]
 pub struct MailboxRust {
+    auth: Option<oauth::Cancellation>,
     commands: Option<mpsc::Sender<Command>>,
+    view: Arc<AtomicU64>,
     selection: Arc<AtomicU64>,
     document: Option<(String, QString)>,
 }
@@ -72,13 +87,11 @@ impl Initialize for ffi::Mailbox {
         self.as_mut().rust_mut().commands = Some(tx);
         let ui = self.qt_thread();
         let selection = self.selection.clone();
+        let view = self.view.clone();
         std::thread::spawn(move || {
             engine_heap::tag_thread();
-            if serve(&ui, rx, selection).is_err() {
-                emit(
-                    &ui,
-                    json!({"type":"error", "text":"Could not open mail. Run gmail signin, then restart Layang."}),
-                );
+            if serve(&ui, &rx, selection, view).is_err() {
+                emit(&ui, json!({"type":"error", "text":"Could not open the mailbox."}));
             }
         });
     }
@@ -92,10 +105,19 @@ impl ffi::Mailbox {
     }
     fn folder(&self, label: &QString) {
         self.selection.fetch_add(1, Ordering::Relaxed);
-        self.send(Command::Folder(label.to_string()));
+        let view = self.view.fetch_add(1, Ordering::Relaxed) + 1;
+        self.send(Command::Folder(label.to_string(), view));
+    }
+    fn search(&self, query: &QString, server: bool) {
+        self.selection.fetch_add(1, Ordering::Relaxed);
+        let view = self.view.fetch_add(1, Ordering::Relaxed) + 1;
+        self.send(Command::Search(query.to_string(), server, view));
     }
     fn page(&self, offset: u32) {
         self.send(Command::Page(offset));
+    }
+    fn select_all(&self) {
+        self.send(Command::SelectAll);
     }
     fn open(&self, thread: i64) {
         self.selection.fetch_add(1, Ordering::Relaxed);
@@ -105,14 +127,54 @@ impl ffi::Mailbox {
         let generation = self.selection.fetch_add(1, Ordering::Relaxed) + 1;
         self.send(Command::Read(id.to_string(), generation));
     }
-    fn archive(&self, thread: i64) {
-        self.send(Command::Archive(ThreadKey(thread)));
+    fn change(&self, request: &QString) {
+        self.send(Command::Change(request.to_string()));
     }
     fn undo(&self, op: i64) {
-        self.send(Command::Undo(OpId(op)));
+        self.send(Command::Undo(op));
     }
     fn refresh(&self) {
         self.send(Command::Refresh);
+    }
+    fn cancel_auth(&self) {
+        if let Some(auth) = &self.auth {
+            auth.cancel();
+        }
+    }
+    fn signin(mut self: Pin<&mut Self>) {
+        if self.auth.is_some() {
+            return;
+        }
+        let ui = self.qt_thread();
+        let Ok((client, auth)) = super::client().and_then(|c| oauth::begin(&c).map(|a| (c, a)).map_err(err)) else {
+            emit(&ui, json!({"type":"authResult","state":"failed"}));
+            return;
+        };
+        self.as_mut().rust_mut().auth = Some(auth.cancellation());
+        emit(&ui, json!({"type":"browser","url":auth.url}));
+        std::thread::spawn(move || {
+            engine_heap::tag_thread();
+            let result = super::Http::new().map_err(|_| OAuthError::Api(ApiError::Transient)).and_then(|http| {
+                auth.finish(&http, &client, Duration::from_mins(15), |signed| {
+                    super::save_account(&state_dir().map_err(|_| OAuthError::Storage)?, signed)
+                })
+            });
+            let state = match result {
+                Ok(_) => "ready",
+                Err(OAuthError::Denied(_)) => "denied",
+                Err(OAuthError::WrongAccount) => "wrongAccount",
+                Err(OAuthError::Storage) => "storage",
+                Err(OAuthError::Cancelled) => "cancelled",
+                Err(_) => "failed",
+            };
+            let _ = ui.queue(move |mut mail| {
+                mail.as_mut().rust_mut().auth = None;
+                if state == "ready" {
+                    mail.send(Command::SignedIn);
+                }
+                mail.update(&QString::from(json!({"type":"authResult","state":state}).to_string()));
+            });
+        });
     }
     fn document(&self, url: &QString) -> QString {
         self.document.as_ref().filter(|(key, _)| *key == url.to_string()).map_or_default(|(_, html)| html.clone())
@@ -125,18 +187,53 @@ fn emit(ui: &Ui, event: Value) {
     let _ = ui.queue(move |mail| mail.update(&QString::from(event.to_string())));
 }
 
-fn deliver(ui: &Ui, id: String, generation: u64, body: Option<(Option<String>, String)>) {
+fn emit_view(ui: &Ui, view: u64, event: Value) {
+    let _ = ui.queue(move |mail| {
+        if mail.view.load(Ordering::Relaxed) == view {
+            mail.update(&QString::from(event.to_string()));
+        }
+    });
+}
+
+fn status(ui: &Ui, state: &str) {
+    emit(ui, json!({"type":"status","state":state}));
+}
+
+fn failure_state(error: ApiError) -> &'static str {
+    match error {
+        ApiError::Auth => "auth",
+        ApiError::KeyringUnavailable | ApiError::DesktopInactive => "keyring",
+        ApiError::PortalMissing => "portal",
+        ApiError::Quota => "quota",
+        _ => "offline",
+    }
+}
+
+fn deliver(ui: &Ui, reader: &Reader, id: String, generation: u64, body: Option<(Option<String>, String)>) {
+    let attachments: Vec<_> = reader
+        .attachments(ACCOUNT, &id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| !a.name.is_empty())
+        .map(|a| json!({"id":a.part_id,"name":a.name,"mime":a.mime,"size":a.size}))
+        .collect();
     let _ = ui.queue(move |mut mail| {
         if mail.selection.load(Ordering::Relaxed) != generation {
             return;
         }
         let event = if let Some((html, text)) = body {
             let url = format!("mail://body/{generation}");
-            let content = html
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("<pre>{}</pre>", ammonia::clean_text(&text)));
+            let content = match html.filter(|s| !s.trim().is_empty()) {
+                Some(s) if s.contains(r#"<article id="m-body" class="m "#) => s,
+                Some(legacy) => format!(r#"<article id="m-body" class="m none">{legacy}</article>"#),
+                None => format!(
+                    r#"<article id="m-body" class="m none"><pre>{}</pre></article>"#,
+                    ammonia::clean_text(&text)
+                ),
+            };
+            let blocked = content.contains(" data-blocked-image=\"");
             mail.as_mut().rust_mut().document = Some((url.clone(), QString::from(content)));
-            json!({"type":"body", "id":id, "url":url})
+            json!({"type":"body", "id":id, "url":url, "attachments":attachments, "imagesBlocked":blocked})
         } else {
             json!({"type":"bodyError", "id":id})
         };
@@ -145,26 +242,67 @@ fn deliver(ui: &Ui, id: String, generation: u64, body: Option<(Option<String>, S
 }
 
 enum Network {
+    SignedIn,
     Fetch(String, u64),
+    Search(String, u64),
     Refresh,
     Flush,
 }
 
-fn serve(ui: &Ui, commands: mpsc::Receiver<Command>, selection: Arc<AtomicU64>) -> Result<(), String> {
-    let session = Session::open()?;
-    let reader = Reader::open(&state_dir()?.join("mail.db")).map_err(err)?;
+fn serve(
+    ui: &Ui,
+    commands: &mpsc::Receiver<Command>,
+    selection: Arc<AtomicU64>,
+    view: Arc<AtomicU64>,
+) -> Result<(), String> {
+    let dir = state_dir()?;
+    if !dir.join("account").exists() && !dir.join("refresh-token").exists() {
+        status(ui, "firstRun");
+        loop {
+            match commands.recv() {
+                Ok(Command::SignedIn) => break,
+                Ok(_) => (),
+                Err(_) => return Ok(()),
+            }
+        }
+    }
+    let client = super::client().inspect_err(|_| status(ui, "auth"))?;
+    let mut session = Session::connect(client, &dir)?;
+    let reader = Reader::open(&dir.join("mail.db")).map_err(err)?;
     let (tx, rx) = mpsc::channel();
     let mut cache = Cache {
         reader,
         store: session.store.clone(),
+        events: session.events.take().ok_or("missing store events")?,
         label: String::new(),
+        view: 0,
+        matches: Vec::new(),
+        server_ids: Vec::new(),
         names: Vec::new(),
-        undo: None,
+        undo: Batch::default(),
         network: tx,
     };
     let target = ui.clone();
-    std::thread::spawn(move || network(session, &target, &rx, &selection));
-    for command in commands {
+    std::thread::spawn(move || network(session, &target, &rx, &selection, &view));
+    let mut next_wake = Instant::now();
+    loop {
+        let command = if Instant::now() >= next_wake {
+            next_wake = Instant::now() + Duration::from_secs(15);
+            match cache.store.wake_due(now_ms()) {
+                Ok(n) if n > 0 && cache.view != 0 => Command::Reload,
+                Ok(_) => continue,
+                Err(_) => {
+                    emit(ui, json!({"type":"error","text":"Could not wake snoozed conversations."}));
+                    continue;
+                }
+            }
+        } else {
+            match commands.recv_timeout(next_wake.saturating_duration_since(Instant::now())) {
+                Ok(command) => command,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        };
         if cache.handle(ui, command).is_err() {
             emit(ui, json!({"type":"error","text":"Could not update the mailbox. Try refreshing."}));
         }
@@ -172,119 +310,302 @@ fn serve(ui: &Ui, commands: mpsc::Receiver<Command>, selection: Arc<AtomicU64>) 
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct Change {
+    threads: Vec<i64>,
+    action: String,
+    #[serde(default)]
+    add: Labels,
+    #[serde(default)]
+    remove: Labels,
+    #[serde(default)]
+    wake: i64,
+}
+
+impl Change {
+    fn intent(&self, ids: &Labels, now: i64) -> Option<Intent> {
+        let mut change = match self.action.as_str() {
+            "archive" if ids.contains(INBOX) => return Some(Intent::Archive),
+            "read" if ids.contains("UNREAD") => return Some(Intent::MarkRead),
+            "unread" if !ids.contains("UNREAD") => return Some(Intent::MarkUnread),
+            "star" if !ids.contains("STARRED") => return Some(Intent::Star),
+            "unstar" if ids.contains("STARRED") => return Some(Intent::Unstar),
+            "snooze" if self.wake > now && ids.contains(INBOX) => return Some(Intent::Snooze { wake_ts: self.wake }),
+            "delete" | "spam" | "notSpam" => {
+                let (add, remove) = match self.action.as_str() {
+                    "delete" => ("TRASH", [INBOX, "SPAM"]),
+                    "spam" => ("SPAM", [INBOX, "TRASH"]),
+                    _ => (INBOX, ["SPAM", "TRASH"]),
+                };
+                LabelChange { add: Labels::from([add.to_owned()]), remove: remove.map(str::to_owned).into() }
+            }
+            "labels" | "move" => {
+                if (self.action == "move" && self.add.is_empty())
+                    || self
+                        .add
+                        .iter()
+                        .chain(&self.remove)
+                        .any(|id| id.is_empty() || id.starts_with('~') || id.contains(char::is_whitespace))
+                {
+                    return None;
+                }
+                let mut remove = self.remove.clone();
+                if self.action == "move" {
+                    remove.extend([INBOX, "SPAM", "TRASH"].map(str::to_owned));
+                }
+                LabelChange { add: self.add.clone(), remove }
+            }
+            _ => return None,
+        };
+        // A dispatched Undo inverts the payload. Don't invert labels we didn't change.
+        change.remove.retain(|id| ids.contains(id) && !change.add.contains(id));
+        change.add.retain(|id| !ids.contains(id));
+        (!change.add.is_empty() || !change.remove.is_empty()).then_some(Intent::Labels(change))
+    }
+}
+
+#[derive(Default)]
+struct Batch {
+    id: i64,
+    // Local snoozes have no journal id; undo them with Unsnooze.
+    ops: Vec<(ThreadKey, Option<OpId>)>,
+}
+
 struct Cache {
     reader: Reader,
     store: Arc<Store>,
+    events: mpsc::Receiver<StoreEvent>,
     label: String,
+    view: u64,
+    matches: Vec<ThreadRow>,
+    server_ids: Vec<String>,
     names: Vec<(String, String)>,
-    undo: Option<(OpId, ThreadKey)>,
+    undo: Batch,
     network: mpsc::Sender<Network>,
 }
 
 impl Cache {
     fn handle(&mut self, ui: &Ui, command: Command) -> engine::store::Result<()> {
         match command {
-            Command::Folder(label) => self.label = label,
+            Command::Folder(label, view) => {
+                self.view = view;
+                self.label = label;
+                self.server_ids.clear();
+                self.matches.clear();
+            }
+            Command::Search(query, server, view) => {
+                self.view = view;
+                self.label = format!("~search:{query}");
+                self.server_ids.clear();
+                if server {
+                    let _ = self.network.send(Network::Search(query, view));
+                }
+            }
+            Command::Results(ids, view) => {
+                if self.view != view {
+                    return Ok(());
+                }
+                self.server_ids = ids;
+            }
             Command::Reload => (),
+            Command::SignedIn => {
+                let _ = self.network.send(Network::SignedIn);
+                return Ok(());
+            }
             Command::Refresh => {
                 let _ = self.network.send(Network::Refresh);
                 return Ok(());
             }
+            Command::SelectAll => {
+                let ids: Vec<_> = if self.label.starts_with("~search:") {
+                    self.matches.iter().map(|row| row.thread.0).collect()
+                } else {
+                    self.reader.folder_threads(ACCOUNT, &self.label)?.into_iter().map(|key| key.0).collect()
+                };
+                emit_view(ui, self.view, json!({"type":"selection","threads":ids}));
+                return Ok(());
+            }
             Command::Page(offset) => {
                 let mut rows = Vec::new();
-                for row in self.reader.page_at(ACCOUNT, &self.label, offset, 64)? {
+                let page = if self.label.starts_with("~search:") {
+                    self.matches.iter().skip(offset as usize).take(64).cloned().collect()
+                } else {
+                    self.reader.page_at(ACCOUNT, &self.label, offset, 64)?
+                };
+                for row in page {
                     let ids = self.reader.thread_labels(ACCOUNT, row.thread)?;
                     let labels: Vec<_> =
                         self.names.iter().filter(|(key, _)| ids.contains(key)).map(|(_, name)| name).collect();
                     rows.push(json!({"thread":row.thread.0, "subject":row.subject, "time":row.time,
                         "participants":row.participants,"snippet":row.snippet,"count":row.msg_count,
                         "unread":row.unread,"starred":ids.contains("STARRED"),"labels":labels,
-                        "inbox":ids.contains(super::INBOX)}));
+                        "inbox":ids.contains(INBOX),"labelIds":ids,"woken":row.woken}));
                 }
-                emit(ui, json!({"type":"page","label":self.label,"offset":offset,"rows":rows}));
+                emit_view(ui, self.view, json!({"type":"page","label":self.label,"offset":offset,"rows":rows}));
                 return Ok(());
             }
             Command::Open(thread) => {
                 let headers = self.reader.conversation(ACCOUNT, thread)?;
+                let account = self.reader.setting("email")?.unwrap_or_default();
                 let messages: Vec<_> = headers
                     .iter()
                     .map(|m| {
-                        json!({"id":m.gm_id,"from":m.from,
-                    "time":m.internal_ts,"snippet":m.snippet})
+                        let (from, email) =
+                            m.from.trim().strip_suffix('>').and_then(|s| s.rsplit_once('<')).map_or_else(
+                                || (m.from.as_str(), if m.from.contains('@') { m.from.as_str() } else { "" }),
+                                |(name, email)| (name.trim().trim_matches('"'), email.trim()),
+                            );
+                        json!({"id":m.gm_id,"from":if from.is_empty() {email} else {from},"email":email,
+                            "isMe":!email.is_empty() && email.eq_ignore_ascii_case(&account),"to":m.to,"cc":m.cc,
+                            "mailingList":m.mailing_list,"starred":m.labels.contains("STARRED"),
+                            "failedSenderDomain":m.failed_sender_domain,
+                            "time":m.internal_ts,"snippet":m.snippet})
                     })
                     .collect();
                 emit(
                     ui,
                     json!({"type":"thread","thread":thread.0,"messages":messages,
+                    "gone":headers.is_empty(),"spam":headers.iter().any(|m| m.labels.contains("SPAM")),
+                    "mailingList":headers.iter().any(|m| m.mailing_list),
                     "subject":headers.last().map(|m| &m.subject)}),
                 );
                 return Ok(());
             }
             Command::Read(id, generation) => {
                 if let Some(body) = self.reader.body(ACCOUNT, &id)? {
-                    deliver(ui, id, generation, Some(body));
+                    deliver(ui, &self.reader, id, generation, Some(body));
                 } else if self.reader.has_message(ACCOUNT, &id)? {
                     let _ = self.network.send(Network::Fetch(id, generation));
                 } else {
-                    deliver(ui, id, generation, None);
+                    deliver(ui, &self.reader, id, generation, None);
                 }
                 return Ok(());
             }
-            Command::Archive(thread) => {
-                if !self.reader.thread_labels(ACCOUNT, thread)?.contains(super::INBOX) {
-                    emit(ui, json!({"type":"error","text":"This conversation has already left the Inbox."}));
-                    return self.folders(ui);
-                }
-                if let Some(op) = self.store.intent(ACCOUNT, thread, Intent::Archive, now_ms())? {
-                    self.undo = Some((op, thread));
-                    emit(ui, json!({"type":"archived","op":op.0,"thread":thread.0}));
-                    let _ = self.network.send(Network::Flush);
-                }
-            }
-            Command::Undo(op) => {
-                if let Some((_, thread)) = self.undo.filter(|(last, _)| *last == op) {
-                    self.store.undo(op)?;
-                    self.undo = None;
-                    emit(ui, json!({"type":"undone","thread":thread.0}));
-                    let _ = self.network.send(Network::Flush);
-                }
-            }
+            Command::Change(request) => self.change(ui, &request),
+            Command::Undo(op) => self.undo(ui, op),
         }
         self.folders(ui)
     }
 
+    fn change(&mut self, ui: &Ui, request: &str) {
+        let Ok(change) = serde_json::from_str::<Change>(request) else {
+            emit(ui, json!({"type":"error","text":"Invalid mailbox change."}));
+            return;
+        };
+        let mut batch = Batch { id: self.undo.id + 1, ops: Vec::new() };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut threads = Vec::new();
+        let mut failed = false;
+        let now = now_ms();
+        for &key in &change.threads {
+            if !seen.insert(key) {
+                continue;
+            }
+            let thread = ThreadKey(key);
+            let Ok(mut ids) = self.reader.thread_labels(ACCOUNT, thread) else {
+                failed = true;
+                continue;
+            };
+            if ids.contains("~snoozed") && change.action != "snooze" {
+                ids.insert(INBOX.to_owned());
+            }
+            let Some(intent) = change.intent(&ids, now) else { continue };
+            if let Ok(op) = self.store.intent(ACCOUNT, thread, intent, now) {
+                batch.ops.push((thread, op));
+                threads.push(key);
+            } else {
+                failed = true;
+            }
+        }
+        if !threads.is_empty() {
+            self.undo = batch;
+            emit(ui, json!({"type":"changed","action":change.action,"threads":threads,"op":self.undo.id}));
+            let _ = self.network.send(Network::Flush);
+        }
+        if failed || threads.is_empty() {
+            emit(ui, json!({"type":"error","text":"Some conversations could not be changed."}));
+        }
+    }
+
+    fn undo(&mut self, ui: &Ui, op: i64) {
+        if self.undo.id != op || self.undo.ops.is_empty() {
+            return;
+        }
+        let mut threads = Vec::new();
+        let count = self.undo.ops.len();
+        for (thread, journal) in self.undo.ops.drain(..) {
+            let result = match journal {
+                Some(id) => self.store.undo(id),
+                None => self.store.intent(ACCOUNT, thread, Intent::Unsnooze, now_ms()),
+            };
+            if result.is_ok() {
+                threads.push(thread.0);
+            }
+        }
+        if !threads.is_empty() {
+            emit(ui, json!({"type":"undone","threads":threads,"thread":threads[0],"op":op}));
+            let _ = self.network.send(Network::Flush);
+        }
+        if threads.len() != count {
+            emit(ui, json!({"type":"error","text":"Some changes could not be undone."}));
+        }
+    }
+
     fn folders(&mut self, ui: &Ui) -> engine::store::Result<()> {
+        for event in self.events.try_iter() {
+            if let StoreEvent::ViewEmptied { account: Some(ACCOUNT), view, .. } = event {
+                emit(ui, json!({"type":"emptied","label":view.label_id()}));
+            }
+        }
         let counts = self.reader.label_counts(ACCOUNT)?;
         let account = self.reader.setting("email")?.unwrap_or_else(|| "Gmail".to_owned());
         self.names = self.reader.setting("labels")?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let system = [
             ("INBOX", "Inbox"),
             ("~primary", "Primary"),
+            ("~social", "Social"),
+            ("~promotions", "Promotions"),
+            ("~updates", "Updates"),
+            ("~forums", "Forums"),
             ("STARRED", "Starred"),
             ("~snoozed", "Snoozed"),
             ("DRAFT", "Drafts"),
             ("SENT", "Sent"),
-            ("IMPORTANT", "Important"),
+            ("~all", "All Mail"),
             ("SPAM", "Spam"),
             ("TRASH", "Trash"),
         ];
         let labels: Vec<_> = system
             .into_iter()
             .chain(self.names.iter().map(|(id, name)| (id.as_str(), name.as_str())))
-            .map(|(id, name)| json!({"id":id,"name":name,"unread":counts.get(id).map_or(0,|c|c.1)}))
+            .map(|(id, name)| {
+                let (total, unread) = counts.get(id).copied().unwrap_or_default();
+                json!({"id":id,"name":name,"total":total,"unread":unread})
+            })
             .collect();
         emit(ui, json!({"type":"folders","account":account,"labels":labels}));
-        emit(ui, json!({"type":"folder","label":self.label,"count":counts.get(&self.label).map_or(0,|c|c.0)}));
+        let count = if let Some(query) = self.label.strip_prefix("~search:") {
+            self.matches = self.reader.search(&[ACCOUNT], query, 500)?.unwrap_or_default();
+            let server = self.reader.rows_for_messages(ACCOUNT, &self.server_ids)?;
+            let mut seen: std::collections::BTreeSet<_> = self.matches.iter().map(|row| row.thread).collect();
+            self.matches.extend(server.into_iter().filter(|row| seen.insert(row.thread)));
+            self.matches.sort_by_key(|row| std::cmp::Reverse((row.time, row.thread)));
+            json!(self.matches.len())
+        } else {
+            json!(counts.get(&self.label).map_or(0, |c| c.0))
+        };
+        emit_view(ui, self.view, json!({"type":"folder","label":self.label,"count":count}));
         Ok(())
     }
 }
 
-fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selection: &AtomicU64) {
+fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selection: &AtomicU64, view: &AtomicU64) {
     engine_heap::tag_thread();
     let mut next = Instant::now();
     let mut flush = None;
     let mut directory = true;
     loop {
+        session.gmail.failure = None;
         let deadline = flush.unwrap_or(next).min(next);
         let reload = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -296,8 +617,31 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
                     .ok()
                     .and_then(|row| session.store.store_bodies(ACCOUNT, vec![row], now_ms()).ok())
                     .and_then(|()| session.reader.body(ACCOUNT, &id).ok().flatten());
-                deliver(ui, id, generation, body);
-                continue;
+                deliver(ui, &session.reader, id, generation, body);
+                false
+            }
+            Ok(Network::Search(query, generation)) => {
+                let current = || view.load(Ordering::Relaxed) == generation;
+                if !current() {
+                    continue;
+                }
+                let result = sync::server_search(
+                    ACCOUNT,
+                    &query,
+                    64,
+                    |id| session.reader.has_message(ACCOUNT, id).unwrap_or(false),
+                    &mut |req| if current() { session.gmail.fetch(req) } else { Err(ApiError::Transient) },
+                    &mut |batch| session.store.apply_sync(batch),
+                );
+                if !current() {
+                    continue;
+                }
+                if let Ok((ids, _)) = result {
+                    let _ = ui.queue(move |mail| mail.send(Command::Results(ids, generation)));
+                } else if session.gmail.failure.is_none() {
+                    emit_view(ui, generation, json!({"type":"error","text":"Could not search Gmail."}));
+                }
+                false
             }
             Ok(Network::Flush) => {
                 flush = Some(Instant::now() + Duration::from_millis(engine::store::COALESCE_MS.into()));
@@ -308,25 +652,37 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
                 session.flush_ops().is_ok_and(|n| n > 0)
             }
             event => {
+                if matches!(event, Ok(Network::SignedIn)) {
+                    session.gmail.access = super::AccountAccess::default();
+                }
                 let manual = event.is_ok();
                 if manual {
                     session.gmail.access.desktop(engine::oauth::DesktopEvent::Retry);
-                    emit(ui, json!({"type":"status","text":"Syncing…"}));
                 }
                 let before = session.reader.history_cursor(ACCOUNT).ok();
-                let ok = session.sync(50).is_ok();
+                if manual || before == Some(None) {
+                    status(ui, "downloading");
+                }
+                let ok = session
+                    .sync(50, |done, total| {
+                        emit(ui, json!({"type":"progress", "done":done, "total":total}));
+                        let _ = ui.queue(|mail| mail.send(Command::Reload));
+                    })
+                    .is_ok();
                 let changed = ok && (manual || directory) && session.directory().is_ok();
                 if changed {
                     directory = false;
                 }
-                emit(
-                    ui,
-                    json!({"type":"status","text":if ok {"Synced just now"} else {"Offline · Showing cached mail"}}),
-                );
+                if session.gmail.failure.is_none() {
+                    status(ui, if ok { "ok" } else { "offline" });
+                }
                 next = Instant::now() + Duration::from_secs(if ok { 15 } else { 60 });
                 changed || manual || before != session.reader.history_cursor(ACCOUNT).ok()
             }
         };
+        if let Some(error) = session.gmail.failure {
+            status(ui, failure_state(error));
+        }
         if reload {
             let _ = ui.queue(|mail| mail.send(Command::Reload));
         }
@@ -355,4 +711,27 @@ impl Session {
 #[must_use]
 pub fn run() -> i32 {
     ffi::runLayang()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Change, INBOX, Intent, Labels};
+
+    #[test]
+    fn delete_only_moves_to_trash_and_undo_preserves_archived_mail() -> Result<(), Box<dyn std::error::Error>> {
+        let change: Change = serde_json::from_str(r#"{"action":"delete","threads":[1,2]}"#)?;
+        for mut ids in [Labels::from([INBOX.to_owned()]), Labels::from(["Label_1".to_owned()])] {
+            let before = ids.clone();
+            let Some(Intent::Labels(delta)) = change.intent(&ids, 0) else {
+                return Err("expected label change".into());
+            };
+            delta.apply(&mut ids);
+            assert!(ids.contains("TRASH"));
+            assert!(!ids.contains(INBOX));
+            assert_eq!(change.intent(&ids, 0), None);
+            delta.inverse().apply(&mut ids);
+            assert_eq!(ids, before);
+        }
+        Ok(())
+    }
 }

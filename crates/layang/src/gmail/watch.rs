@@ -41,7 +41,7 @@ pub(super) fn run() -> Result<(), String> {
         session.gmail.timing = measure.then(Default::default);
         let wake = push.as_mut().and_then(|channel| channel.update(&mut session.gmail));
         let started = Instant::now();
-        let sync = session.sync(50);
+        let sync = session.sync(50, |_, _| {});
         let sync_ms = started.elapsed().as_millis();
         if let Err(error) = &sync {
             eprintln!("sync: {error}");

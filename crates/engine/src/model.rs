@@ -63,6 +63,8 @@ pub enum Intent {
     MarkUnread,
     Star,
     Unstar,
+    /// Edit Gmail label ids, not local virtual labels.
+    Labels(LabelChange),
     /// Local only: Gmail keeps the thread in INBOX.
     Snooze {
         wake_ts: i64,
@@ -85,6 +87,7 @@ impl Intent {
             Intent::MarkUnread => Some(change(&[UNREAD], &[])),
             Intent::Star => Some(change(&[STARRED], &[])),
             Intent::Unstar => Some(change(&[], &[STARRED])),
+            Intent::Labels(change) => Some(change.clone()),
             Intent::Snooze { .. } | Intent::Unsnooze => None,
         }
     }
@@ -234,6 +237,10 @@ pub struct MessageMeta {
     /// Gmail `internalDate`, milliseconds since the epoch.
     pub internal_ts: i64,
     pub from: String,
+    pub to: String,
+    pub cc: String,
+    pub mailing_list: bool,
+    pub failed_sender_domain: Option<String>,
     pub subject: String,
     pub snippet: String,
     pub labels: Labels,

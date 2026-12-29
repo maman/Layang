@@ -34,6 +34,11 @@ CREATE TABLE IF NOT EXISTS pending_op(op_id INTEGER PRIMARY KEY AUTOINCREMENT, a
 CREATE INDEX IF NOT EXISTS op_due ON pending_op(state, not_before) WHERE state < 2;
 CREATE TABLE IF NOT EXISTS snooze(thread_key INTEGER PRIMARY KEY, account_key INT, wake_ts INT,
   tombstone INT);
+CREATE INDEX IF NOT EXISTS snooze_due ON snooze(wake_ts) WHERE tombstone = 0;
+CREATE TABLE IF NOT EXISTS wake(thread_key INTEGER PRIMARY KEY, wake_ts INT, archived_by INT);
+CREATE TRIGGER IF NOT EXISTS expire_wake AFTER DELETE ON pending_op BEGIN
+  DELETE FROM wake WHERE thread_key = OLD.thread_key AND archived_by = OLD.op_id;
+END;
 CREATE TABLE IF NOT EXISTS body(msg_key INTEGER PRIMARY KEY, html BLOB, text BLOB, fetched_ts INT);
 CREATE TABLE IF NOT EXISTS attachment(msg_key INT, part_id TEXT, gm_att_id TEXT, name TEXT, mime TEXT,
   size INT, content_id TEXT, PRIMARY KEY (msg_key, part_id)) WITHOUT ROWID;
@@ -41,6 +46,39 @@ CREATE TABLE IF NOT EXISTS setting(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROW
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(subject, people, body, content='', contentless_delete=1,
   tokenize='unicode61 remove_diacritics 2');
 ";
+
+const CATEGORIES: [(&str, &str); 4] = [
+    ("CATEGORY_SOCIAL", "~social"),
+    ("CATEGORY_PROMOTIONS", "~promotions"),
+    ("CATEGORY_UPDATES", "~updates"),
+    ("CATEGORY_FORUMS", "~forums"),
+];
+
+/// Existing caches already include optimistic edits in `labels_visible` and hide snoozed Inbox rows.
+fn backfill_virtual_labels(conn: &mut Connection) -> Result<()> {
+    if conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? >= 1 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT OR IGNORE INTO thread_label
+         SELECT account_key, '~all', MAX(internal_ts), thread_key FROM message
+         WHERE instr(' ' || labels_visible || ' ', ' SPAM ') = 0
+           AND instr(' ' || labels_visible || ' ', ' TRASH ') = 0 GROUP BY thread_key",
+        [],
+    )?;
+    for (category, label) in CATEGORIES {
+        tx.execute(
+            "INSERT OR IGNORE INTO thread_label
+             SELECT i.account_key, ?2, i.sort_ts, i.thread_key FROM thread_label i
+             JOIN thread_label c ON c.thread_key = i.thread_key WHERE i.label_id = 'INBOX' AND c.label_id = ?1",
+            params![category, label],
+        )?;
+    }
+    tx.pragma_update(None, "user_version", 1)?;
+    tx.commit()?;
+    Ok(())
+}
 
 const QUEUED: i64 = 0;
 const IN_FLIGHT: i64 = 1;
@@ -91,6 +129,7 @@ enum StoreMsg {
     Sync { batch: SyncBatch, reply: Reply<()> },
     Intent { account: AccountKey, thread: ThreadKey, intent: Intent, now: i64, reply: Reply<Option<OpId>> },
     Undo { op_id: OpId, reply: Reply<Option<OpId>> },
+    WakeDue { now: i64, reply: Reply<usize> },
     TakeDue { account: AccountKey, now: i64, reply: Reply<Vec<DueOp>> },
     Complete { op_id: OpId, outcome: OpOutcome, now: i64, reply: Reply<()> },
     MarkComplete { account: AccountKey, reply: Reply<()> },
@@ -109,12 +148,33 @@ impl Store {
     /// Opens or creates the database and starts the store thread, which calls
     /// `on_thread_start` first so the app can tag its allocations.
     pub fn open(path: &Path, on_thread_start: fn()) -> Result<(Store, mpsc::Receiver<StoreEvent>)> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -2048;
              PRAGMA soft_heap_limit = 5242880; PRAGMA hard_heap_limit = 6291456;",
         )?;
         conn.execute_batch(SCHEMA)?;
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('message') WHERE name='recipients')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE message ADD COLUMN recipients TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE message ADD COLUMN cc TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE message ADD COLUMN mailing_list INT NOT NULL DEFAULT 0;
+                 COMMIT;",
+            )?;
+        }
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('message') WHERE name='failed_sender_domain')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            conn.execute_batch("ALTER TABLE message ADD COLUMN failed_sender_domain TEXT")?;
+        }
+        backfill_virtual_labels(&mut conn)?;
         let (tx, rx) = mpsc::channel();
         let (events, events_rx) = mpsc::channel();
         let join = thread::Builder::new()
@@ -152,6 +212,11 @@ impl Store {
     /// Undoes an op. A queued op is deleted; an op already sent gets an inverse op, which is returned.
     pub fn undo(&self, op_id: OpId) -> Result<Option<OpId>> {
         self.call(|reply| StoreMsg::Undo { op_id, reply })
+    }
+
+    /// Wake elapsed local snoozes across all accounts. Returns the number processed.
+    pub fn wake_due(&self, now_ms: i64) -> Result<usize> {
+        self.call(|reply| StoreMsg::WakeDue { now: now_ms, reply })
     }
 
     /// Marks due ops in flight, at most one per thread, in journal order.
@@ -226,6 +291,7 @@ impl Writer {
                 drop(reply.send(self.intent(account, thread, intent, now)));
             }
             StoreMsg::Undo { op_id, reply } => drop(reply.send(self.undo(op_id))),
+            StoreMsg::WakeDue { now, reply } => drop(reply.send(self.wake_due(now))),
             StoreMsg::TakeDue { account, now, reply } => drop(reply.send(self.take_due(account, now))),
             StoreMsg::Complete { op_id, outcome, now, reply } => {
                 drop(reply.send(self.complete(op_id, outcome, now)));
@@ -344,7 +410,15 @@ impl Writer {
                          VALUES (?1, ?2, ?3, ?4, ?5, 0)",
                         params![account.0, thread.0, encode_change(&change), QUEUED, now + i64::from(COALESCE_MS)],
                     )?;
-                    op_id = Some(OpId(tx.last_insert_rowid()));
+                    let id = OpId(tx.last_insert_rowid());
+                    if change.remove.contains(INBOX) {
+                        // Keep the wake time only for Undo of this specific archive.
+                        tx.execute(
+                            "UPDATE wake SET archived_by = ?2 WHERE thread_key = ?1 AND archived_by IS NULL",
+                            params![thread.0, id.0],
+                        )?;
+                    }
+                    op_id = Some(id);
                 }
                 (Intent::Snooze { wake_ts }, None) => {
                     tx.execute(
@@ -377,6 +451,10 @@ impl Writer {
         self.write(|tx, touched| {
             touched.insert(ThreadKey(thread));
             let cause = Cause::Undo { op_id };
+            tx.execute(
+                "UPDATE wake SET archived_by = NULL WHERE thread_key = ?1 AND archived_by = ?2",
+                params![thread, op_id.0],
+            )?;
             if state == QUEUED {
                 tx.execute("DELETE FROM pending_op WHERE op_id = ?1", [op_id.0])?;
                 return Ok((None, cause));
@@ -392,6 +470,21 @@ impl Writer {
                 params![account, thread, encode_change(&decode_change(&payload).inverse()), QUEUED],
             )?;
             Ok((Some(OpId(tx.last_insert_rowid())), cause))
+        })
+    }
+
+    fn wake_due(&mut self, now: i64) -> Result<usize> {
+        self.write(|tx, touched| {
+            let mut stmt = tx.prepare_cached(
+                "DELETE FROM snooze WHERE tombstone = 0 AND wake_ts <= ?1 RETURNING thread_key, wake_ts",
+            )?;
+            let rows = stmt.query_map([now], |r| Ok((ThreadKey(r.get(0)?), r.get::<_, i64>(1)?)))?;
+            for row in rows {
+                let (thread, wake_ts) = row?;
+                tx.execute("INSERT INTO wake VALUES (?1, ?2, NULL)", params![thread.0, wake_ts])?;
+                touched.insert(thread);
+            }
+            Ok((touched.len(), Cause::Sync))
         })
     }
 
@@ -458,6 +551,10 @@ impl Writer {
                     )?;
                 }
                 OpOutcome::Dropped => {
+                    tx.execute(
+                        "UPDATE wake SET archived_by = NULL WHERE thread_key = ?1 AND archived_by = ?2",
+                        params![thread, op_id.0],
+                    )?;
                     tx.execute("DELETE FROM pending_op WHERE op_id = ?1", [op_id.0])?;
                 }
                 OpOutcome::Retry { not_before } => {
@@ -540,12 +637,29 @@ fn upsert_message(tx: &Transaction<'_>, account: AccountKey, m: &MessageMeta) ->
     )?;
     let labels = encode_labels(&m.labels);
     if let Some((msg_key, _, _)) = find_message(tx, account, &m.gm_id)? {
-        tx.execute("UPDATE message SET labels_server = ?2 WHERE msg_key = ?1", params![msg_key, labels])?;
+        tx.execute(
+            "UPDATE message SET labels_server = ?2, recipients = ?3, cc = ?4, mailing_list = ?5, failed_sender_domain = ?6 WHERE msg_key = ?1",
+            params![msg_key, labels, m.to, m.cc, m.mailing_list, m.failed_sender_domain],
+        )?;
     } else {
         tx.execute(
             "INSERT INTO message (account_key, gm_id, thread_key, internal_ts, from_name, subject, snippet,
-               labels_server, labels_visible) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
-            params![account.0, m.gm_id, thread, m.internal_ts, m.from, m.subject, m.snippet, labels],
+               labels_server, labels_visible, recipients, cc, mailing_list, failed_sender_domain)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                account.0,
+                m.gm_id,
+                thread,
+                m.internal_ts,
+                m.from,
+                m.subject,
+                m.snippet,
+                labels,
+                m.to,
+                m.cc,
+                m.mailing_list,
+                m.failed_sender_domain
+            ],
         )?;
         // Subject and people are searchable at once; the body column fills in when the body arrives.
         tx.execute(
@@ -618,6 +732,7 @@ fn recompute_thread(tx: &Transaction<'_>, thread: ThreadKey) -> Result<Option<(A
     if msgs.is_empty() {
         tx.execute("DELETE FROM thread WHERE thread_key = ?1", [thread.0])?;
         tx.execute("DELETE FROM snooze WHERE thread_key = ?1", [thread.0])?;
+        tx.execute("DELETE FROM wake WHERE thread_key = ?1", [thread.0])?;
         tx.execute("DELETE FROM pending_op WHERE thread_key = ?1", [thread.0])?;
         return Ok(Some((account, old, Flags::default())));
     }
@@ -633,6 +748,9 @@ fn recompute_thread(tx: &Transaction<'_>, thread: ThreadKey) -> Result<Option<(A
         if &encoded != stored_visible {
             tx.execute("UPDATE message SET labels_visible = ?2 WHERE msg_key = ?1", params![msg_key, encoded])?;
         }
+        if !visible.contains("SPAM") && !visible.contains("TRASH") {
+            label_ts.insert("~all".to_owned(), *ts);
+        }
         for label in visible {
             let e = label_ts.entry(label).or_insert(*ts);
             *e = (*e).max(*ts);
@@ -642,14 +760,10 @@ fn recompute_thread(tx: &Transaction<'_>, thread: ThreadKey) -> Result<Option<(A
         }
     }
 
+    let (_, latest, _, subject, snippet, _, _) = &msgs[msgs.len() - 1];
     let unread = label_ts.contains_key(UNREAD);
-    let has_category = label_ts.keys().any(|l| l.starts_with("CATEGORY_"));
-    if let Some(&ts) = label_ts.get(INBOX)
-        && (label_ts.contains_key(crate::model::CATEGORY_PERSONAL) || !has_category)
-    {
-        label_ts.insert(View::Primary.label_id().to_owned(), ts);
-    }
     apply_snooze(tx, thread, &mut label_ts)?;
+    let woken = apply_wake(tx, thread, *latest, &mut label_ts)?;
     {
         let mut stmt = tx.prepare_cached("INSERT INTO thread_label VALUES (?1, ?2, ?3, ?4)")?;
         for (label, ts) in &label_ts {
@@ -657,11 +771,10 @@ fn recompute_thread(tx: &Transaction<'_>, thread: ThreadKey) -> Result<Option<(A
         }
     }
 
-    let (_, _, _, subject, snippet, _, _) = &msgs[msgs.len() - 1];
     tx.execute(
-        "UPDATE thread SET subject = ?2, participants = ?3, snippet = ?4, msg_count = ?5, unread = ?6
+        "UPDATE thread SET subject = ?2, participants = ?3, snippet = ?4, msg_count = ?5, unread = ?6, woken = ?7
          WHERE thread_key = ?1",
-        params![thread.0, subject, participants.join(", "), snippet, msgs.len(), unread],
+        params![thread.0, subject, participants.join(", "), snippet, msgs.len(), unread, woken],
     )?;
     let new = Flags {
         inbox: label_ts.contains_key(INBOX),
@@ -681,13 +794,49 @@ fn apply_snooze(tx: &Transaction<'_>, thread: ThreadKey, label_ts: &mut BTreeMap
     if let Some(wake_ts) = snooze {
         if label_ts.contains_key(INBOX) {
             label_ts.remove(INBOX);
-            label_ts.remove(View::Primary.label_id());
             label_ts.insert(View::Snoozed.label_id().to_owned(), wake_ts);
         } else {
             tx.execute("UPDATE snooze SET tombstone = 1 WHERE thread_key = ?1", [thread.0])?;
         }
     }
     Ok(())
+}
+
+/// Project Inbox tabs, promoting a woken thread only in Inbox and Primary.
+fn apply_wake(
+    tx: &Transaction<'_>,
+    thread: ThreadKey,
+    latest: i64,
+    labels: &mut BTreeMap<String, i64>,
+) -> Result<bool> {
+    let inbox = labels.get(INBOX).copied();
+    let wake: Option<(i64, Option<i64>)> = tx
+        .query_row("SELECT wake_ts, archived_by FROM wake WHERE thread_key = ?1", [thread.0], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let mut woken = false;
+    if let Some((ts, archived_by)) = wake {
+        // A hidden wake survives only while its archive can be undone. A normal move
+        // back to Inbox (rather than Undo) must not revive it.
+        if latest > ts || inbox.is_none() != archived_by.is_some() {
+            tx.execute("DELETE FROM wake WHERE thread_key = ?1", [thread.0])?;
+        } else if inbox.is_some() {
+            labels.insert(INBOX.to_owned(), ts);
+            woken = true;
+        }
+    }
+    if let Some(ts) = inbox {
+        for (category, label) in CATEGORIES {
+            if labels.contains_key(category) {
+                labels.insert(label.to_owned(), ts);
+            }
+        }
+        if labels.contains_key(crate::model::CATEGORY_PERSONAL) || !labels.keys().any(|l| l.starts_with("CATEGORY_")) {
+            labels.insert(View::Primary.label_id().to_owned(), labels[INBOX]);
+        }
+    }
+    Ok(woken)
 }
 
 /// Applies count deltas and returns the events to emit after commit.
@@ -762,6 +911,16 @@ impl Reader {
         Ok(Reader { conn })
     }
 
+    /// Snapshot the current folder for Select All without materializing its message previews.
+    pub fn folder_threads(&self, account: AccountKey, label: &str) -> Result<Vec<ThreadKey>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT thread_key FROM thread_label WHERE account_key=?1 AND label_id=?2
+             ORDER BY sort_ts DESC, thread_key DESC",
+        )?;
+        let rows = stmt.query_map(params![account.0, label], |r| Ok(ThreadKey(r.get(0)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// A scrollbar jump needs an index position, not every thread before it.
     pub fn page_at(&self, account: AccountKey, label: &str, offset: u32, limit: usize) -> Result<Vec<ThreadRow>> {
         let after = if offset == 0 {
@@ -804,7 +963,7 @@ impl Reader {
     /// Chronological headers for the reading pane. Bodies are loaded independently.
     pub fn conversation(&self, account: AccountKey, thread: ThreadKey) -> Result<Vec<MessageMeta>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT gm_id, gm_thread_id, internal_ts, from_name, m.subject, m.snippet, labels_visible
+            "SELECT gm_id, gm_thread_id, internal_ts, from_name, m.subject, m.snippet, labels_visible, recipients, cc, mailing_list, failed_sender_domain
              FROM message m JOIN thread USING(thread_key) WHERE m.account_key=?1 AND thread_key=?2
              ORDER BY internal_ts, msg_key",
         )?;
@@ -817,6 +976,10 @@ impl Reader {
                 subject: r.get(4)?,
                 snippet: r.get(5)?,
                 labels: decode_labels(&r.get::<_, String>(6)?),
+                to: r.get(7)?,
+                cc: r.get(8)?,
+                mailing_list: r.get(9)?,
+                failed_sender_domain: r.get(10)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -950,6 +1113,25 @@ impl Reader {
              ORDER BY tl.sort_ts DESC, m.internal_ts DESC LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![account.0, label, i64::try_from(limit).unwrap_or(i64::MAX)], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// MIME parts for one cached message, including inline images.
+    pub fn attachments(&self, account: AccountKey, gm_id: &str) -> Result<Vec<crate::model::AttachmentMeta>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT part_id, gm_att_id, name, mime, size, content_id FROM attachment JOIN message USING(msg_key)
+             WHERE account_key = ?1 AND gm_id = ?2 ORDER BY part_id",
+        )?;
+        let rows = stmt.query_map(params![account.0, gm_id], |r| {
+            Ok(crate::model::AttachmentMeta {
+                part_id: r.get(0)?,
+                gm_att_id: r.get(1)?,
+                name: r.get(2)?,
+                mime: r.get(3)?,
+                size: r.get(4)?,
+                content_id: r.get(5)?,
+            })
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
