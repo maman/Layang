@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["crates/engine", "crates/layang", "crates/layang-krunner"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+engine = { path = "crates/engine" }
+ammonia = "4"
+ashpd = { version = "0.14", features = ["inhibit", "notification"] }
+ece = { version = "2.4", default-features = false, features = ["backend-openssl"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+mimalloc = { version = "0.1.52", default-features = false, features = ["extended"] }
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+flate2 = "1"
+getrandom = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "aws-lc-rs", "native-tokio", "tls12"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "http2", "tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "time"] }
+keyring-core = "1.1"
+oo7 = { version = "0.7", default-features = false, features = ["tokio", "native_crypto"] }
+apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
+windows-native-keyring-store = "1.1"
+zeroize = { version = "1", features = ["serde"] }
+zstd = { version = "0.14", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+# Internal, unpublished crates: each module has one documented error enum.
+missing_errors_doc = "allow"

@@ -1,0 +1,11 @@
+{
+  "name": "layang-relay",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.19.0" },
+  "dependencies": {
+    "@block65/webcrypto-web-push": "2.0.0",
+    "jose": "6.3.1"
+  },
+  "devDependencies": { "wrangler": "4.177.0" }
+}

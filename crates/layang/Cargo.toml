@@ -1,0 +1,37 @@
+[package]
+name = "layang"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine.workspace = true
+ammonia.workspace = true
+libmimalloc-sys.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd.workspace = true
+base64.workspace = true
+ece.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+tokio = { workspace = true, features = ["macros"] }
+
+# The workspace lints, except that unsafe is denied rather than forbidden so the
+# allocator wrapper and the SQLite memory counters can allow it item by item.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+# Internal, unpublished crates: each module has one documented error enum.
+missing_errors_doc = "allow"

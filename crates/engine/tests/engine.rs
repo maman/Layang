@@ -1,0 +1,581 @@
+#![allow(clippy::unwrap_used, reason = "test helpers fail the test on any error")]
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
+
+use engine::model::{
+    AccountKey, DueOp, HistoryChange, HistoryId, INBOX, Intent, Labels, MessageMeta, OpId, OpOutcome, StoreEvent,
+    SyncBatch, ThreadKey, View,
+};
+use engine::store::{Reader, Store, StoreError};
+use engine::sync::{ApiError, Filter, Request, SyncError, incremental};
+use serde_json::{Value, json};
+
+const A: AccountKey = AccountKey(1);
+
+struct Db {
+    dir: PathBuf,
+    store: Option<Store>,
+    events: Receiver<StoreEvent>,
+    reader: Reader,
+}
+
+impl Db {
+    fn new(name: &str) -> Db {
+        let dir = std::env::temp_dir().join(format!("layang-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mail.db");
+        let (store, events) = Store::open(&path, || {}).unwrap();
+        store.add_account(A).unwrap();
+        let reader = Reader::open(&path).unwrap();
+        Db { dir, store: Some(store), events, reader }
+    }
+
+    fn store(&self) -> &Store {
+        self.store.as_ref().unwrap()
+    }
+
+    fn drain(&self) -> Vec<StoreEvent> {
+        self.events.try_iter().collect()
+    }
+
+    fn inbox(&self) -> Vec<(String, i64)> {
+        self.view(A, INBOX)
+    }
+
+    /// (subject, time) of a label's rows, newest first.
+    fn view(&self, account: AccountKey, label: &str) -> Vec<(String, i64)> {
+        self.reader.page(account, label, None, 100).unwrap().into_iter().map(|r| (r.subject, r.time)).collect()
+    }
+
+    fn thread(&self, gm_thread_id: &str) -> ThreadKey {
+        self.reader.thread_key(A, gm_thread_id).unwrap().unwrap()
+    }
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        self.store = None;
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn labels(ls: &[&str]) -> Labels {
+    ls.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn meta(id: &str, thread: &str, ts: i64, ls: &[&str]) -> MessageMeta {
+    MessageMeta {
+        gm_id: id.into(),
+        gm_thread_id: thread.into(),
+        internal_ts: ts,
+        from: "Ann <ann@example.com>".into(),
+        subject: thread.into(),
+        snippet: String::new(),
+        labels: labels(ls),
+    }
+}
+
+/// A Gmail mock serving `history.list` two records a page and `messages.get` metadata.
+struct MockGmail {
+    oldest_valid: u64,
+    mailbox_history_id: u64,
+    records: Vec<Value>,
+    messages: BTreeMap<String, Value>,
+    calls: Vec<Request>,
+    fail_on_call: Option<usize>,
+}
+
+impl MockGmail {
+    fn handle(&mut self, req: &Request) -> Result<String, ApiError> {
+        self.calls.push(req.clone());
+        if self.fail_on_call == Some(self.calls.len()) {
+            return Err(ApiError::Transient);
+        }
+        match req {
+            Request::HistoryList { start, page_token } => {
+                if start.0 < self.oldest_valid {
+                    return Err(ApiError::NotFound);
+                }
+                let after: Vec<&Value> = self
+                    .records
+                    .iter()
+                    .filter(|r| r["id"].as_str().unwrap().parse::<u64>().unwrap() > start.0)
+                    .collect();
+                let from: usize = page_token.as_deref().map_or(0, |t| t.parse().unwrap());
+                let page: Vec<&Value> = after.iter().skip(from).take(2).copied().collect();
+                let mut body = json!({ "history": page, "historyId": self.mailbox_history_id.to_string() });
+                if from + 2 < after.len() {
+                    body["nextPageToken"] = json!((from + 2).to_string());
+                }
+                Ok(body.to_string())
+            }
+            Request::MessageGet { id } => self.messages.get(id).map(Value::to_string).ok_or(ApiError::NotFound),
+            Request::Profile => Ok(json!({ "historyId": self.mailbox_history_id.to_string() }).to_string()),
+            Request::LabelsList => {
+                let labels: std::collections::BTreeSet<&str> = self
+                    .messages
+                    .values()
+                    .flat_map(|m| m["labelIds"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()))
+                    .collect();
+                Ok(json!({ "labels": labels.iter().map(|l| json!({ "id": l })).collect::<Vec<_>>() }).to_string())
+            }
+            Request::MessagesList { filter, .. } => {
+                let ids: Vec<Value> = self
+                    .messages
+                    .values()
+                    .filter(|m| filter.as_ref().is_none_or(|f| matches(m, f)))
+                    .map(|m| json!({ "id": m["id"] }))
+                    .collect();
+                Ok(json!({ "messages": ids }).to_string())
+            }
+            // Threads with a matching message, newest first, `max` a page; the token is an offset.
+            Request::ThreadsList { filter, max, page_token } => {
+                let mut msgs: Vec<&Value> = self.messages.values().filter(|m| matches(m, filter)).collect();
+                msgs.sort_by_key(|m| std::cmp::Reverse(m["internalDate"].as_str().unwrap().parse::<i64>().unwrap()));
+                let mut threads: Vec<&str> = Vec::new();
+                for m in msgs {
+                    let t = m["threadId"].as_str().unwrap();
+                    if !threads.contains(&t) {
+                        threads.push(t);
+                    }
+                }
+                let from: usize = page_token.as_deref().map_or(0, |t| t.parse().unwrap());
+                let max = *max as usize;
+                let page: Vec<Value> = threads.iter().skip(from).take(max).map(|t| json!({ "id": t })).collect();
+                let mut body = json!({ "threads": page });
+                if from + max < threads.len() {
+                    body["nextPageToken"] = json!((from + max).to_string());
+                }
+                Ok(body.to_string())
+            }
+            Request::ThreadGet { id } => {
+                let messages: Vec<&Value> = self.messages.values().filter(|m| m["threadId"] == id.as_str()).collect();
+                Ok(json!({ "messages": messages }).to_string())
+            }
+            Request::ThreadModify { id, change } => {
+                let mut found = false;
+                for m in self.messages.values_mut().filter(|m| m["threadId"] == id.as_str()) {
+                    found = true;
+                    let mut ls: Labels =
+                        m["labelIds"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_owned()).collect();
+                    change.apply(&mut ls);
+                    m["labelIds"] = json!(ls);
+                }
+                if found { Ok(json!({ "id": id }).to_string()) } else { Err(ApiError::NotFound) }
+            }
+            Request::MessageFull { .. } | Request::AttachmentGet { .. } | Request::Watch { .. } => {
+                Err(ApiError::Permanent(400))
+            }
+        }
+    }
+}
+
+/// Labels match by id; `newer_than:` matches everything; other queries match the subject.
+fn matches(m: &Value, filter: &Filter) -> bool {
+    match filter {
+        Filter::Label(l) => m["labelIds"].as_array().unwrap().iter().any(|x| x == l.as_str()),
+        Filter::Query(q) if q.starts_with("newer_than:") => true,
+        Filter::Query(q) => m["payload"]["headers"][1]["value"].as_str().unwrap().contains(q.as_str()),
+    }
+}
+
+fn gmail_message(id: &str, thread: &str, ts: i64, ls: &[&str]) -> (String, Value) {
+    let value = json!({
+        "id": id, "threadId": thread, "labelIds": ls, "snippet": "hi", "internalDate": ts.to_string(),
+        "payload": { "headers": [ { "name": "From", "value": "Ann <ann@example.com>" }, { "name": "Subject", "value": thread } ] }
+    });
+    (id.to_owned(), value)
+}
+
+fn mailbox(fail_on_call: Option<usize>) -> MockGmail {
+    let added = |h: u64, id: &str| json!({ "id": h.to_string(), "messagesAdded": [ { "message": { "id": id, "threadId": "x" } } ] });
+    MockGmail {
+        oldest_valid: 100,
+        mailbox_history_id: 110,
+        records: vec![
+            added(101, "m1"),
+            added(102, "m2"),
+            added(103, "m3"),
+            json!({ "id": "104", "labelsRemoved": [ { "message": { "id": "m3", "threadId": "t2" }, "labelIds": ["INBOX"] } ] }),
+            added(105, "m4"),
+            json!({ "id": "106", "messagesDeleted": [ { "message": { "id": "m4", "threadId": "t3" } } ] }),
+        ],
+        // m4 is gone by the time we fetch it.
+        messages: [
+            gmail_message("m1", "t1", 1_000, &["INBOX", "UNREAD"]),
+            gmail_message("m2", "t1", 2_000, &["SENT"]),
+            gmail_message("m3", "t2", 1_500, &["INBOX"]),
+        ]
+        .into_iter()
+        .collect(),
+        calls: Vec::new(),
+        fail_on_call,
+    }
+}
+
+fn run(db: &Db, gmail: &mut MockGmail, cursor: u64) -> Result<(HistoryId, u32), SyncError> {
+    incremental(A, HistoryId(cursor), &mut |r| gmail.handle(r), &mut |b| db.store().apply_sync(b))
+}
+
+#[test]
+fn history_replay_builds_threads_and_an_interrupted_run_resumes_from_the_saved_cursor() {
+    let db = Db::new("replay");
+    // Page 3 fails: pages 1 and 2 (records 101–104) are committed with cursor 104.
+    let mut gmail = mailbox(Some(7));
+    assert!(matches!(run(&db, &mut gmail, 100), Err(SyncError::Api(ApiError::Transient))));
+    assert_eq!(db.reader.history_cursor(A).unwrap(), Some(HistoryId(104)));
+
+    let mut gmail = mailbox(None);
+    let (cursor, units) = run(&db, &mut gmail, 104).unwrap();
+    assert_eq!(cursor, HistoryId(110));
+    assert_eq!(db.reader.history_cursor(A).unwrap(), Some(HistoryId(110)));
+    // One history page (2 units) and one messages.get for m4, which 404s (20 units).
+    assert_eq!(units, 22);
+
+    // t1's Inbox time is its newest message *with INBOX* (m1), not the newer sent reply.
+    let rows = db.reader.page(A, INBOX, None, 10).unwrap();
+    assert_eq!(rows.len(), 1, "t2 was archived by record 104, t3's only message was deleted");
+    assert_eq!((rows[0].subject.as_str(), rows[0].time, rows[0].msg_count, rows[0].unread), ("t1", 1_000, 2, true));
+    assert_eq!(db.view(A, "SENT"), vec![("t1".to_owned(), 2_000)]);
+    let inbox = db.reader.count(A, View::Inbox).unwrap();
+    assert_eq!((inbox.threads, inbox.unread), (1, 1));
+    // No category labels at all, so Primary is the whole Inbox.
+    assert_eq!(db.reader.count(A, View::Primary).unwrap().threads, 1);
+}
+
+#[test]
+fn an_expired_cursor_reports_resync_instead_of_wiping_anything() {
+    let db = Db::new("expired");
+    let mut gmail = mailbox(None);
+    run(&db, &mut gmail, 100).unwrap();
+    assert!(matches!(run(&db, &mut gmail, 50), Err(SyncError::CursorExpired)));
+    assert_eq!(db.inbox().len(), 1);
+    assert_eq!(gmail.calls.last().map(Request::cost), Some(2));
+}
+
+#[test]
+fn bootstrap_takes_its_cursor_from_get_profile_before_listing_and_replay_continues_from_there() {
+    let db = Db::new("bootstrap");
+    let mut gmail = mailbox(None);
+    // The mailbox is at history 103 when bootstrap starts: m1–m3 exist, 104–106 come later.
+    gmail.mailbox_history_id = 103;
+    gmail.records.retain(|r| r["id"].as_str().unwrap().parse::<u64>().unwrap() <= 103);
+    let (cursor, units) =
+        engine::sync::bootstrap(A, 50, &mut |r| gmail.handle(r), &mut |b| db.store().apply_sync(b)).unwrap();
+    assert_eq!(cursor, HistoryId(103));
+    assert_eq!(gmail.calls[0], Request::Profile, "the cursor must predate the listing");
+    // getProfile 1 + threads.list 10 + two threads.get at 40.
+    assert_eq!(units, 91);
+    assert_eq!(db.inbox().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["t2", "t1"]);
+    assert_eq!(db.reader.history_cursor(A).unwrap(), Some(HistoryId(103)));
+
+    // Later the mailbox moves on; incremental sync applies only records after 103.
+    let mut gmail = mailbox(None);
+    run(&db, &mut gmail, 103).unwrap();
+    assert_eq!(db.inbox().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["t1"], "record 104 archived t2");
+    assert!(gmail.calls.iter().all(|c| !matches!(c, Request::MessageGet { id } if id != "m4")));
+}
+
+fn seed_two_inbox_threads(db: &Db) {
+    let changes = vec![
+        HistoryChange::Added(meta("a1", "A", 1_000, &["INBOX"])),
+        HistoryChange::Added(meta("b1", "B", 2_000, &["INBOX", "UNREAD"])),
+    ];
+    db.store().apply_sync(SyncBatch { account: A, changes, cursor: Some(HistoryId(1)) }).unwrap();
+    db.store().mark_complete(A).unwrap();
+    db.drain();
+}
+
+fn emptied(events: &[StoreEvent]) -> Vec<(Option<AccountKey>, View)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            StoreEvent::ViewEmptied { account, view, .. } => Some((*account, *view)),
+            StoreEvent::CountsChanged { .. } => None,
+        })
+        .collect()
+}
+
+#[test]
+fn journal_is_optimistic_replays_over_server_changes_and_undoes_queued_and_sent_ops() {
+    let db = Db::new("journal");
+    let s = db.store();
+    seed_two_inbox_threads(&db);
+    let (a, b) = (db.thread("A"), db.thread("B"));
+
+    let op1 = s.intent(A, b, Intent::Archive, 0).unwrap().unwrap();
+    assert_eq!(db.inbox(), vec![("A".to_owned(), 1_000)]);
+    assert_eq!(emptied(&db.drain()), Vec::<(Option<AccountKey>, View)>::new());
+
+    // A late server echo re-adds INBOX and stars the message: the star shows, the archive holds.
+    let changes = vec![HistoryChange::LabelsAdded { gm_id: "b1".into(), labels: labels(&["INBOX", "STARRED"]) }];
+    s.apply_sync(SyncBatch { account: A, changes, cursor: Some(HistoryId(2)) }).unwrap();
+    let (server, visible) = db.reader.message_labels(A, "b1").unwrap().unwrap();
+    assert!(server.contains(INBOX) && !visible.contains(INBOX) && visible.contains("STARRED"));
+
+    // Undo of a queued op deletes it; nothing reaches Gmail.
+    assert_eq!(s.undo(op1).unwrap(), None);
+    assert_eq!(db.reader.pending_ops(A).unwrap(), 0);
+    assert_eq!(db.inbox().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["B", "A"]);
+
+    let op2 = s.intent(A, a, Intent::Archive, 0).unwrap().unwrap();
+    db.drain();
+    let op3 = s.intent(A, b, Intent::Archive, 0).unwrap().unwrap();
+    let mut gone = emptied(&db.drain());
+    gone.sort();
+    assert_eq!(gone, [(None, View::Inbox), (None, View::Primary), (Some(A), View::Inbox), (Some(A), View::Primary)]);
+    // A stale undo toast for op1 must not undo a newer op that reused its id.
+    assert!(matches!(s.undo(op1), Err(StoreError::UnknownOp(_))));
+
+    // Ops wait 250 ms to coalesce, then go out one per thread.
+    assert_eq!(s.take_due(A, 100).unwrap(), Vec::<DueOp>::new());
+    let due: Vec<OpId> = s.take_due(A, 300).unwrap().into_iter().map(|d| d.op_id).collect();
+    assert_eq!(due, [op2, op3]);
+
+    // Undo after sending queues the inverse; B is back at once, and no celebration fires.
+    let op4 = s.undo(op3).unwrap().unwrap();
+    assert_eq!(db.inbox().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["B"]);
+    assert_eq!(emptied(&db.drain()), Vec::<(Option<AccountKey>, View)>::new());
+    assert_eq!(s.take_due(A, 300).unwrap(), Vec::<DueOp>::new(), "the inverse waits for op3 on the same thread");
+
+    s.complete(op3, OpOutcome::Done, 300).unwrap();
+    assert_eq!(db.inbox().len(), 1, "op3's ack must not flip B out while op4 is pending");
+    assert_eq!(s.take_due(A, 300).unwrap().into_iter().map(|d| d.op_id).collect::<Vec<_>>(), [op4]);
+    s.complete(op4, OpOutcome::Done, 300).unwrap();
+    let (server, _) = db.reader.message_labels(A, "b1").unwrap().unwrap();
+    assert!(server.contains(INBOX));
+
+    // A transient failure retries later; a permanent one drops the op and shows server state.
+    s.complete(op2, OpOutcome::Retry { not_before: 1_000 }, 300).unwrap();
+    assert_eq!(s.take_due(A, 500).unwrap(), Vec::<DueOp>::new());
+    assert_eq!(s.take_due(A, 1_000).unwrap().len(), 1);
+    s.complete(op2, OpOutcome::Dropped, 1_000).unwrap();
+    assert_eq!(db.reader.pending_ops(A).unwrap(), 0);
+    let inbox = db.reader.count(A, View::Inbox).unwrap();
+    assert_eq!((inbox.threads, inbox.unread), (2, 1));
+}
+
+#[test]
+fn snooze_moves_the_thread_to_snoozed_and_an_archive_elsewhere_cancels_it() {
+    let db = Db::new("snooze");
+    seed_two_inbox_threads(&db);
+    let a = db.thread("A");
+    assert_eq!(db.store().intent(A, a, Intent::Snooze { wake_ts: 9_000 }, 0).unwrap(), None);
+    assert_eq!(db.inbox().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["B"]);
+    assert_eq!(db.view(A, "~snoozed"), vec![("A".to_owned(), 9_000)]);
+    assert_eq!(db.reader.count(A, View::Snoozed).unwrap().threads, 1);
+
+    let changes = vec![HistoryChange::LabelsRemoved { gm_id: "a1".into(), labels: labels(&["INBOX"]) }];
+    db.store().apply_sync(SyncBatch { account: A, changes, cursor: Some(HistoryId(2)) }).unwrap();
+    assert_eq!(db.view(A, "~snoozed"), Vec::<(String, i64)>::new());
+    assert_eq!(db.reader.count(A, View::Snoozed).unwrap().threads, 0);
+    assert_eq!(emptied(&db.drain()), Vec::<(Option<AccountKey>, View)>::new(), "sync never celebrates");
+}
+
+#[test]
+fn unified_pages_merge_accounts_in_order_and_continue_from_the_cursor_without_gaps() {
+    let db = Db::new("unified");
+    let b = AccountKey(2);
+    db.store().add_account(b).unwrap();
+    // Interleaved times, with a tie at 3_000 across accounts.
+    for (account, times) in [(A, [1_000, 3_000, 5_000]), (b, [2_000, 3_000, 4_000])] {
+        let changes = times
+            .iter()
+            .map(|&t| {
+                HistoryChange::Added(meta(&format!("{}-{t}", account.0), &format!("{}-{t}", account.0), t, &["INBOX"]))
+            })
+            .collect();
+        db.store().apply_sync(SyncBatch { account, changes, cursor: Some(HistoryId(1)) }).unwrap();
+    }
+    let first = db.reader.unified_page(&[A, b], INBOX, None, 4).unwrap();
+    let rest = db.reader.unified_page(&[A, b], INBOX, first.last().map(engine::model::ThreadRow::cursor), 4).unwrap();
+    let all: Vec<String> = first.iter().chain(&rest).map(|r| r.subject.clone()).collect();
+    // Within the tie, the higher thread key (inserted later, account 2) comes first.
+    assert_eq!(all, ["1-5000", "2-4000", "2-3000", "1-3000", "2-2000", "1-1000"]);
+    assert!(db.reader.page_plan().unwrap().contains("USING PRIMARY KEY"), "{}", db.reader.page_plan().unwrap());
+}
+
+fn gmail_with(messages: &[(&str, &str, i64, &[&str])], history_id: u64) -> MockGmail {
+    MockGmail {
+        oldest_valid: 0,
+        mailbox_history_id: history_id,
+        records: Vec::new(),
+        messages: messages.iter().map(|(id, t, ts, ls)| gmail_message(id, t, *ts, ls)).collect(),
+        calls: Vec::new(),
+        fail_on_call: None,
+    }
+}
+
+fn fetched(gmail: &MockGmail) -> Vec<String> {
+    gmail
+        .calls
+        .iter()
+        .filter_map(|c| match c {
+            Request::MessageGet { id } | Request::ThreadGet { id } => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn resync_reconciles_cached_labels_and_deletions_and_fetches_only_missing_inbox_mail() {
+    let db = Db::new("resync");
+    run(&db, &mut mailbox(None), 100).unwrap();
+    // While the cursor was expired: m1 was read, m2 deleted, m3 starred, m5 arrived in the
+    // Inbox, and m6 arrived outside it.
+    let mut gmail = gmail_with(
+        &[
+            ("m1", "t1", 1_000, &["INBOX"]),
+            ("m3", "t2", 1_500, &["STARRED"]),
+            ("m5", "t3", 3_000, &["INBOX", "UNREAD"]),
+            ("m6", "t4", 4_000, &["Label_9"]),
+        ],
+        500,
+    );
+    let (cursor, _) =
+        engine::sync::resync(A, db.reader.server_labels(A).unwrap(), &mut |r| gmail.handle(r), &mut |b| {
+            db.store().apply_sync(b)
+        })
+        .unwrap();
+    assert_eq!(cursor, HistoryId(500));
+    assert_eq!(db.reader.history_cursor(A).unwrap(), Some(HistoryId(500)));
+    assert_eq!(db.reader.message_labels(A, "m1").unwrap().unwrap().0, labels(&["INBOX"]));
+    assert_eq!(db.reader.message_labels(A, "m2").unwrap(), None);
+    assert_eq!(db.reader.message_labels(A, "m3").unwrap().unwrap().0, labels(&["STARRED"]));
+    assert_eq!(fetched(&gmail), ["m5"], "only Inbox mail the cache lacks is fetched");
+    assert_eq!(db.inbox().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["t3", "t1"]);
+    let inbox = db.reader.count(A, View::Inbox).unwrap();
+    assert_eq!((inbox.threads, inbox.unread), (2, 1));
+}
+
+#[test]
+fn backfill_finishes_inbox_before_recent_mail_skips_cached_threads_and_resumes_from_its_state() {
+    let db = Db::new("backfill");
+    let mut gmail = gmail_with(
+        &[
+            ("a1", "a", 3_000, &["INBOX"]),
+            ("b1", "b", 2_000, &["INBOX"]),
+            ("c1", "c", 1_000, &["INBOX"]),
+            ("d1", "d", 500, &["Label_1"]),
+        ],
+        10,
+    );
+    let changes = vec![HistoryChange::Added(meta("b1", "b", 2_000, &["INBOX"]))];
+    db.store().apply_sync(SyncBatch { account: A, changes, cursor: Some(HistoryId(10)) }).unwrap();
+
+    let mut state = engine::sync::Backfill::Inbox { page_token: None };
+    let mut stages = Vec::new();
+    while state != engine::sync::Backfill::Done {
+        let known = |id: &str| db.reader.thread_key(A, id).unwrap().is_some();
+        let (next, _) = engine::sync::backfill_step(A, &state, 2, known, &mut |r| gmail.handle(r), &mut |b| {
+            db.store().apply_sync(b)
+        })
+        .unwrap();
+        // The state survives a restart as a setting string.
+        state = engine::sync::Backfill::decode(&next.encode());
+        assert_eq!(state, next);
+        stages.push(state.encode());
+    }
+    assert_eq!(stages, ["inbox 2", "recent ", "recent 2", "done"]);
+    assert_eq!(fetched(&gmail), ["a", "c", "d"], "b was cached; a, b, c are known by the Recent pass");
+    assert_eq!(db.view(A, "Label_1"), vec![("d".to_owned(), 500)]);
+}
+
+#[test]
+fn dispatch_sends_threads_modify_and_maps_failures_to_drop_or_retry() {
+    let db = Db::new("dispatch");
+    let mut gmail = mailbox(None);
+    gmail.mailbox_history_id = 103;
+    gmail.records.retain(|r| r["id"].as_str().unwrap().parse::<u64>().unwrap() <= 103);
+    engine::sync::bootstrap(A, 50, &mut |r| gmail.handle(r), &mut |b| db.store().apply_sync(b)).unwrap();
+    let s = db.store();
+    let op = s.intent(A, db.thread("t1"), Intent::Archive, 0).unwrap().unwrap();
+    let due = s.take_due(A, 300).unwrap();
+    assert_eq!(due.iter().map(|d| d.op_id).collect::<Vec<_>>(), [op]);
+
+    let outcome = engine::sync::dispatch(&due[0], due[0].attempts, 300, &mut |r| gmail.handle(r));
+    assert_eq!(outcome, OpOutcome::Done);
+    let sent = gmail.calls.last().unwrap();
+    assert_eq!(sent.path(), "threads/t1/modify?fields=id");
+    assert_eq!(sent.body().unwrap(), r#"{"addLabelIds":[],"removeLabelIds":["INBOX"]}"#);
+    assert!(gmail.messages["m1"]["labelIds"].as_array().unwrap().iter().all(|l| l != "INBOX"));
+    s.complete(op, outcome, 300).unwrap();
+    assert_eq!(db.reader.message_labels(A, "m1").unwrap().unwrap().0, labels(&["UNREAD"]));
+
+    let gone = DueOp { gm_thread_id: "nope".into(), ..due[0].clone() };
+    assert_eq!(engine::sync::dispatch(&gone, 0, 300, &mut |r| gmail.handle(r)), OpOutcome::Dropped);
+    gmail.fail_on_call = Some(gmail.calls.len() + 1);
+    assert_eq!(
+        engine::sync::dispatch(&due[0], 1, 300, &mut |r| gmail.handle(r)),
+        OpOutcome::Retry { not_before: 300 + 4_000 },
+        "the second failure waits 4 s"
+    );
+}
+
+#[test]
+fn bodies_are_stored_compressed_and_searchable_locally_and_server_search_adds_what_is_missing() {
+    let db = Db::new("search");
+    seed_two_inbox_threads(&db);
+    let body = engine::body::into_row(
+        "a1".into(),
+        Some("<p>Café meeting about <b>budgets</b><script>x()</script></p>"),
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    db.store().store_bodies(A, vec![body], 0).unwrap();
+    let (html, text) = db.reader.body(A, "a1").unwrap().unwrap();
+    assert_eq!(html.as_deref(), Some("<p>Café meeting about <b>budgets</b></p>"));
+    assert_eq!(text, "Café meeting about budgets");
+
+    let subjects = |q: &str| -> Option<Vec<String>> {
+        db.reader.search(&[A], q, 10).unwrap().map(|rows| rows.into_iter().map(|r| r.subject).collect())
+    };
+    assert_eq!(subjects("cafe"), Some(vec!["A".to_owned()]), "diacritics fold, and bodies are indexed");
+    assert_eq!(subjects("subject:B"), Some(vec!["B".to_owned()]), "subjects are indexed before any body");
+    assert_eq!(subjects("is:unread"), Some(vec!["B".to_owned()]));
+    assert_eq!(subjects("from:ann in:inbox"), Some(vec!["B".to_owned(), "A".to_owned()]));
+    assert_eq!(subjects("meeting is:unread"), Some(vec![]));
+    assert_eq!(subjects("label:work"), None, "user labels go to the server");
+
+    let mut gmail = gmail_with(&[("m9", "t9", 9_000, &["Label_9"])], 10);
+    gmail.messages.get_mut("m9").unwrap()["payload"]["headers"][1]["value"] = json!("budget report");
+    let known = |id: &str| db.reader.has_message(A, id).unwrap();
+    let (ids, units) = engine::sync::server_search(A, "budget", 20, known, &mut |r| gmail.handle(r), &mut |b| {
+        db.store().apply_sync(b)
+    })
+    .unwrap();
+    assert_eq!((ids.as_slice(), units), (&["m9".to_owned()][..], 25));
+    let rows = db.reader.rows_for_messages(A, &ids).unwrap();
+    assert_eq!(rows.iter().map(|r| r.subject.as_str()).collect::<Vec<_>>(), ["budget report"]);
+}
+
+#[test]
+fn an_acknowledged_op_stays_undoable_once_for_the_undo_window() {
+    let db = Db::new("undo-acked");
+    let s = db.store();
+    seed_two_inbox_threads(&db);
+    let a = db.thread("A");
+    let op = s.intent(A, a, Intent::Archive, 0).unwrap().unwrap();
+    s.take_due(A, 300).unwrap();
+    s.complete(op, OpOutcome::Done, 1_000).unwrap();
+    assert_eq!(db.inbox().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["B"]);
+
+    // The undo notification is still up after Gmail acknowledged the archive.
+    let inverse = s.undo(op).unwrap().expect("undo after the ack queues the inverse");
+    assert_eq!(db.inbox().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["B", "A"]);
+    assert!(matches!(s.undo(op), Err(StoreError::UnknownOp(_))), "a second undo must not queue another inverse");
+
+    let due = s.take_due(A, 2_000).unwrap();
+    assert_eq!(due.iter().map(|d| (d.op_id, d.change.add.contains(INBOX))).collect::<Vec<_>>(), [(inverse, true)]);
+    s.complete(inverse, OpOutcome::Done, 2_000).unwrap();
+    // 60 s later another acknowledgement purges it.
+    let star = s.intent(A, a, Intent::Star, 2_000).unwrap().unwrap();
+    s.take_due(A, 70_000).unwrap();
+    s.complete(star, OpOutcome::Done, 62_001).unwrap();
+    assert!(matches!(s.undo(inverse), Err(StoreError::UnknownOp(_))));
+    assert!(s.undo(star).unwrap().is_some());
+}
