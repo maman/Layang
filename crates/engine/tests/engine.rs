@@ -113,6 +113,24 @@ impl MockGmail {
                 Ok(body.to_string())
             }
             Request::MessageGet { id } => self.messages.get(id).map(Value::to_string).ok_or(ApiError::NotFound),
+            Request::Profile => Ok(json!({ "historyId": self.mailbox_history_id.to_string() }).to_string()),
+            // Inbox threads are the threads of the stored messages that carry INBOX, newest first.
+            Request::ThreadsList { label, max } => {
+                let mut ids: Vec<(&str, &str)> = self
+                    .messages
+                    .values()
+                    .filter(|m| m["labelIds"].as_array().unwrap().iter().any(|l| l == label.as_str()))
+                    .map(|m| (m["internalDate"].as_str().unwrap(), m["threadId"].as_str().unwrap()))
+                    .collect();
+                ids.sort_unstable_by(|a, b| b.cmp(a));
+                ids.dedup_by_key(|x| x.1);
+                let threads: Vec<Value> = ids.iter().take(*max as usize).map(|(_, t)| json!({ "id": t })).collect();
+                Ok(json!({ "threads": threads }).to_string())
+            }
+            Request::ThreadGet { id } => {
+                let messages: Vec<&Value> = self.messages.values().filter(|m| m["threadId"] == id.as_str()).collect();
+                Ok(json!({ "messages": messages }).to_string())
+            }
         }
     }
 }
@@ -189,6 +207,29 @@ fn an_expired_cursor_reports_resync_instead_of_wiping_anything() {
     assert!(matches!(run(&db, &mut gmail, 50), Err(SyncError::CursorExpired)));
     assert_eq!(db.inbox().len(), 1);
     assert_eq!(gmail.calls.last().map(Request::cost), Some(2));
+}
+
+#[test]
+fn bootstrap_takes_its_cursor_from_get_profile_before_listing_and_replay_continues_from_there() {
+    let db = Db::new("bootstrap");
+    let mut gmail = mailbox(None);
+    // The mailbox is at history 103 when bootstrap starts: m1–m3 exist, 104–106 come later.
+    gmail.mailbox_history_id = 103;
+    gmail.records.retain(|r| r["id"].as_str().unwrap().parse::<u64>().unwrap() <= 103);
+    let (cursor, units) =
+        engine::sync::bootstrap(A, 50, &mut |r| gmail.handle(r), &mut |b| db.store().apply_sync(b)).unwrap();
+    assert_eq!(cursor, HistoryId(103));
+    assert_eq!(gmail.calls[0], Request::Profile, "the cursor must predate the listing");
+    // getProfile 1 + threads.list 10 + two threads.get at 40.
+    assert_eq!(units, 91);
+    assert_eq!(db.inbox().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["t2", "t1"]);
+    assert_eq!(db.reader.history_cursor(A).unwrap(), Some(HistoryId(103)));
+
+    // Later the mailbox moves on; incremental sync applies only records after 103.
+    let mut gmail = mailbox(None);
+    run(&db, &mut gmail, 103).unwrap();
+    assert_eq!(db.inbox().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["t1"], "record 104 archived t2");
+    assert!(gmail.calls.iter().all(|c| !matches!(c, Request::MessageGet { id } if id != "m4")));
 }
 
 fn seed_two_inbox_threads(db: &Db) {

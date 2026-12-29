@@ -74,15 +74,26 @@ impl std::error::Error for SyncError {}
 /// One Gmail API call the sync loop needs. The transport turns it into an HTTP request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
+    Profile,
+    ThreadsList { label: String, max: u32 },
+    ThreadGet { id: String },
     HistoryList { start: HistoryId, page_token: Option<String> },
     MessageGet { id: String },
 }
+
+/// Base of every Gmail API path.
+pub const GMAIL_BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me/";
+
+const METADATA: &str = "format=metadata&metadataHeaders=From&metadataHeaders=Subject";
 
 impl Request {
     /// Quota units the call costs.
     #[must_use]
     pub fn cost(&self) -> u32 {
         match self {
+            Request::Profile => 1,
+            Request::ThreadsList { .. } => 10,
+            Request::ThreadGet { .. } => 40,
             Request::HistoryList { .. } => 2,
             Request::MessageGet { .. } => 20,
         }
@@ -92,6 +103,13 @@ impl Request {
     #[must_use]
     pub fn path(&self) -> String {
         match self {
+            Request::Profile => "profile?fields=historyId".to_owned(),
+            Request::ThreadsList { label, max } => {
+                format!("threads?labelIds={label}&maxResults={max}&fields=threads(id)")
+            }
+            Request::ThreadGet { id } => format!(
+                "threads/{id}?{METADATA}&fields=messages(id,threadId,labelIds,snippet,internalDate,payload/headers)"
+            ),
             Request::HistoryList { start, page_token } => {
                 let mut p = format!(
                     "history?startHistoryId={start}&maxResults=500&historyTypes=messageAdded\
@@ -103,10 +121,9 @@ impl Request {
                 }
                 p
             }
-            Request::MessageGet { id } => format!(
-                "messages/{id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject\
-                 &fields=id,threadId,labelIds,snippet,internalDate,payload/headers"
-            ),
+            Request::MessageGet { id } => {
+                format!("messages/{id}?{METADATA}&fields=id,threadId,labelIds,snippet,internalDate,payload/headers")
+            }
         }
     }
 }
@@ -185,9 +202,35 @@ fn parse_history_id(s: &str) -> Result<HistoryId, SyncError> {
     s.parse().map(HistoryId).map_err(|_| SyncError::Decode(format!("history id {s:?}")))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Profile {
+    history_id: String,
+}
+
+#[derive(Deserialize)]
+struct ThreadList {
+    #[serde(default)]
+    threads: Vec<ThreadRef>,
+}
+
+#[derive(Deserialize)]
+struct ThreadRef {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct GmailThread {
+    #[serde(default)]
+    messages: Vec<GmailMessage>,
+}
+
 /// Parses a `messages.get` metadata response.
 pub fn parse_message(body: &str) -> Result<MessageMeta, SyncError> {
-    let m: GmailMessage = decode(body)?;
+    meta(decode(body)?)
+}
+
+fn meta(m: GmailMessage) -> Result<MessageMeta, SyncError> {
     let header = |name: &str| {
         m.payload.headers.iter().find(|h| h.name.eq_ignore_ascii_case(name)).map_or_default(|h| h.value.clone())
     };
@@ -203,6 +246,44 @@ pub fn parse_message(body: &str) -> Result<MessageMeta, SyncError> {
         snippet: m.snippet,
         labels: m.label_ids.into_iter().collect(),
     })
+}
+
+/// Fetches the newest `threads` Inbox threads for a new account (one-shot).
+///
+/// `getProfile` runs first, so its history id predates everything fetched after it, and
+/// incremental sync from that cursor replays whatever arrives meanwhile. Messages reach the
+/// store in batches of at most 100, each carrying that cursor. Returns it and the units spent.
+pub fn bootstrap(
+    account: AccountKey,
+    threads: u32,
+    fetch: &mut impl FnMut(&Request) -> Result<String, ApiError>,
+    emit: &mut impl FnMut(SyncBatch) -> Result<(), StoreError>,
+) -> Result<(HistoryId, u32), SyncError> {
+    let mut units = 0;
+    let mut call = |req: Request| {
+        units += req.cost();
+        fetch(&req).map_err(SyncError::Api)
+    };
+    let profile: Profile = decode(&call(Request::Profile)?)?;
+    let cursor = parse_history_id(&profile.history_id)?;
+    let list: ThreadList =
+        decode(&call(Request::ThreadsList { label: crate::model::INBOX.to_owned(), max: threads })?)?;
+    let mut changes = Vec::new();
+    for t in list.threads {
+        let body = match call(Request::ThreadGet { id: t.id }) {
+            Err(SyncError::Api(ApiError::NotFound)) => continue,
+            other => other?,
+        };
+        let thread: GmailThread = decode(&body)?;
+        for m in thread.messages {
+            changes.push(HistoryChange::Added(meta(m)?));
+        }
+        if changes.len() >= 100 {
+            emit(SyncBatch { account, changes: std::mem::take(&mut changes), cursor }).map_err(SyncError::Store)?;
+        }
+    }
+    emit(SyncBatch { account, changes, cursor }).map_err(SyncError::Store)?;
+    Ok((cursor, units))
 }
 
 /// Replays history after `cursor`, one store batch per history page (streaming).
