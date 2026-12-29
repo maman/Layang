@@ -1,0 +1,10 @@
+# GitHub Pages site for https://maman.github.io/Layang/
+# README.md is the homepage; PRIVACY.md and TERMS.md become PRIVACY.html and TERMS.html.
+title: Layang
+description: A fast Gmail client for KDE Plasma
+exclude:
+  - crates
+  - Cargo.toml
+  - Cargo.lock
+  - rust-toolchain.toml
+  - target
