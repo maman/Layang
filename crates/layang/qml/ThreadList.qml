@@ -172,7 +172,19 @@ ListView {
         background: Rectangle {
             anchors.fill: parent
             color: Qt.alpha(Kirigami.Theme.highlightColor, cell.selected ? 0.22 : cell.hovered ? 0.09 : 0)
-            border.color: cell.selected ? Kirigami.Theme.highlightColor : "transparent"
+            Rectangle {
+                visible: cell.selected
+                width: parent.width
+                height: 1
+                color: Kirigami.Theme.highlightColor
+            }
+            Rectangle {
+                visible: cell.selected
+                anchors.bottom: parent.bottom
+                width: parent.width
+                height: 1
+                color: Kirigami.Theme.highlightColor
+            }
         }
         Skeleton {
             index: cell.index
