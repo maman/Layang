@@ -644,7 +644,7 @@ impl Writer {
         )?;
         tx.execute(
             "DELETE FROM setting WHERE key GLOB ?1 || ':*' OR key='backfill/' || ?1
-             OR (?1=1 AND key IN ('email','labels','sendAs','push/registration','unifiedpush/instance'))",
+             OR (?1=1 AND key IN ('email','labels','sendAs','filters','forwarding','push/registration','unifiedpush/instance'))",
             [account.0],
         )?;
         for table in [

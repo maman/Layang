@@ -1,7 +1,5 @@
 //! Gmail settings for the Settings window and mail dialogs: filters, forwarding
-//! addresses and signatures, read from the cache's per-account settings. Sync
-//! doesn't download them yet, so they hold only what a fixture wrote; writes stay
-//! in the QML views until the engine dispatches filter and signature changes.
+//! addresses and signatures, read from the cache's per-account settings.
 #![allow(unsafe_code, reason = "cxx-qt generates the C++ ABI boundary")]
 #![allow(
     clippy::unused_self,

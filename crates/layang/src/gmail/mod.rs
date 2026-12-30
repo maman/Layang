@@ -235,7 +235,7 @@ impl Gmail {
                     Some(json) if matches!(req, Request::SaveDraft { id: Some(_), .. }) => {
                         self.http.put_json(&url, token, json)
                     }
-                    None if matches!(req, Request::DiscardDraft { .. }) => {
+                    None if matches!(req, Request::DiscardDraft { .. } | Request::FilterDelete { .. }) => {
                         self.http.delete_json(&url, token, String::new())
                     }
                     Some(json) => self.http.post_json(&url, token, json),

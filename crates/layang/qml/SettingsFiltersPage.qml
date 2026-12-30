@@ -31,14 +31,24 @@ QQC2.ScrollView {
     }
 
     function remove(owner, filter) {
-        const list = filters[owner.key] ?? []
-        const index = list.findIndex(f => f.id === filter.id)
-        setFilters(owner.key, list.filter(f => f.id !== filter.id))
-        applicationWindow().showPassiveNotification(qsTr("Filter deleted"), "short", qsTr("Undo"), () => {
-            const current = (page.filters[owner.key] ?? []).slice()
-            current.splice(Math.min(index, current.length), 0, filter)
-            page.setFilters(owner.key, current)
-        })
+        mailbox.delete_filter(owner.key, filter.id, 0)
+    }
+
+    Connections {
+        target: mailbox
+        function onUpdate(json) {
+            const e = JSON.parse(json)
+            if (e.type === "filterChange" && e.op) {
+                page.setFilters(e.account, (page.filters[e.account] ?? []).filter(f => f.id !== e.id))
+                applicationWindow().showPassiveNotification(qsTr("Filter deleted"), "short", qsTr("Undo"),
+                    () => mailbox.delete_filter(e.account, e.id, e.op))
+            } else if (e.type === "filtersUpdated" || e.type === "filterChange") {
+                page.reload()
+            } else if (e.type === "filterError") {
+                page.reload()
+                applicationWindow().showPassiveNotification(qsTr("Gmail did not confirm the filter change."))
+            }
+        }
     }
 
     // Stores the editor's fields as a Gmail filter resource.

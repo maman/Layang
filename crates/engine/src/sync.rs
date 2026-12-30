@@ -117,11 +117,8 @@ pub enum Request {
     },
     LabelsList,
     SendAsList,
+    FiltersList,
     ForwardingAddresses,
-    CreateForwardingFilter {
-        query: String,
-        address: String,
-    },
     ThreadsList {
         filter: Filter,
         max: u32,
@@ -157,7 +154,6 @@ pub enum Request {
     FilterCreate {
         spec: String,
     },
-    /// Sent as HTTP DELETE; the transport doesn't send it yet.
     FilterDelete {
         id: String,
     },
@@ -178,12 +174,13 @@ impl Request {
     #[must_use]
     pub fn cost(&self) -> u32 {
         match self {
-            Request::Profile | Request::LabelsList | Request::SendAsList | Request::ForwardingAddresses => 1,
+            Request::Profile
+            | Request::LabelsList
+            | Request::SendAsList
+            | Request::FiltersList
+            | Request::ForwardingAddresses => 1,
             Request::HistoryList { .. } => 2,
-            Request::MessagesList { .. }
-            | Request::CreateForwardingFilter { .. }
-            | Request::FilterCreate { .. }
-            | Request::FilterDelete { .. } => 5,
+            Request::MessagesList { .. } | Request::FilterCreate { .. } | Request::FilterDelete { .. } => 5,
             Request::ThreadsList { .. } | Request::ThreadModify { .. } => 10,
             Request::MessageGet { .. } | Request::AttachmentGet { .. } => 20,
             Request::ThreadGet { .. } => 40,
@@ -205,12 +202,13 @@ impl Request {
             Request::Send { id: None, .. } => "messages/send?fields=id,threadId".into(),
             Request::Watch { .. } => "watch?fields=expiration".to_owned(),
             Request::LabelsList => "labels?fields=labels(id,name,type,labelListVisibility)".to_owned(),
+            Request::FiltersList => "settings/filters?fields=filter(id,criteria,action)".to_owned(),
             Request::ForwardingAddresses => {
                 "settings/forwardingAddresses?fields=forwardingAddresses(forwardingEmail,verificationStatus)".to_owned()
             }
-            Request::CreateForwardingFilter { .. } => "settings/filters?fields=id".to_owned(),
             Request::SendAsList => {
-                "settings/sendAs?fields=sendAs(sendAsEmail,displayName,isPrimary,verificationStatus)".to_owned()
+                "settings/sendAs?fields=sendAs(sendAsEmail,displayName,isPrimary,verificationStatus,signature)"
+                    .to_owned()
             }
             Request::ThreadsList { filter, max, page_token } => format!(
                 "threads?{}&maxResults={max}&fields=threads(id),nextPageToken{}",
@@ -234,8 +232,8 @@ impl Request {
             Request::MessageFull { id } => format!("messages/{id}?format=full&fields=id,payload"),
             Request::AttachmentGet { msg, id } => format!("messages/{msg}/attachments/{id}?fields=data"),
             Request::ThreadModify { id, .. } => format!("threads/{id}/modify?fields=id"),
-            Request::FilterCreate { .. } => "settings/filters".to_owned(),
-            Request::FilterDelete { id } => format!("settings/filters/{id}"),
+            Request::FilterCreate { .. } => "settings/filters?fields=id".to_owned(),
+            Request::FilterDelete { id } => format!("settings/filters/{}", crate::oauth::encode(id)),
         }
     }
 
@@ -246,12 +244,6 @@ impl Request {
             Request::SaveDraft { raw, .. } => Some(serde_json::json!({"message":{"raw":raw}}).to_string()),
             Request::Send { id: Some(id), raw } => Some(serde_json::json!({"id":id,"message":{"raw":raw}}).to_string()),
             Request::Send { id: None, raw } => Some(serde_json::json!({"raw":raw}).to_string()),
-            Request::CreateForwardingFilter { query, address } => Some(
-                serde_json::json!({
-                    "criteria": {"query": query}, "action": {"forward": address}
-                })
-                .to_string(),
-            ),
             Request::Watch { topic } => Some(
                 serde_json::json!({
                     "topicName": topic, "labelIds": ["INBOX"], "labelFilterBehavior": "include"
@@ -375,7 +367,9 @@ pub fn create_forwarding_filter(
     if !forwarding_addresses(fetch)?.iter().any(|a| a == address) {
         return Err(SyncError::UnverifiedForwardingAddress);
     }
-    let request = Request::CreateForwardingFilter { query: query.to_owned(), address: address.to_owned() };
+    let request = Request::FilterCreate {
+        spec: serde_json::json!({"criteria":{"query":query},"action":{"forward":address}}).to_string(),
+    };
     let created: Created = decode(&fetch(&request).map_err(SyncError::Api)?)?;
     Ok(created.id)
 }

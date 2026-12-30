@@ -60,6 +60,8 @@ mod ffi {
         #[qinvokable]
         fn rsvp(self: &Mailbox, account: i64, id: &QString, answer: &QString, undo: i64);
         #[qinvokable]
+        fn delete_filter(self: &Mailbox, account: i64, id: &QString, undo: i64);
+        #[qinvokable]
         fn undo(self: &Mailbox, op: i64);
         #[qinvokable]
         fn refresh(self: &Mailbox);
@@ -82,6 +84,7 @@ enum Command {
     LoadMore(u64),
     Suggest(String, AccountKey),
     Rsvp(AccountKey, String, String, i64),
+    DeleteFilter(AccountKey, String, i64),
     Results(AccountKey, Option<ApiError>, u64),
     Connectivity(AccountKey, bool),
     Page(u32),
@@ -185,6 +188,9 @@ impl ffi::Mailbox {
     }
     fn undo(&self, op: i64) {
         self.send(Command::Undo(op));
+    }
+    fn delete_filter(&self, account: i64, id: &QString, undo: i64) {
+        self.send(Command::DeleteFilter(AccountKey(account), id.to_string(), undo));
     }
     fn refresh(&self) {
         self.send(Command::Refresh);
@@ -755,9 +761,37 @@ impl Cache {
                 return Ok(());
             }
             Command::Change(request) => self.change(ui, &request),
+            Command::DeleteFilter(account, id, undo) => return self.delete_filter(ui, account, &id, undo),
             Command::Undo(op) => self.undo(ui, op),
         }
         self.folders(ui)
+    }
+
+    fn delete_filter(&self, ui: &Ui, account: AccountKey, id: &str, undo: i64) -> engine::store::Result<()> {
+        let op = if undo > 0 {
+            self.store.undo(OpId(undo)).map(|_| None)
+        } else {
+            let filters = self.account_setting(account, "filters")?.unwrap_or_default();
+            let Some(mut spec) =
+                serde_json::from_str::<Vec<Value>>(&filters).unwrap_or_default().into_iter().find(|f| f["id"] == id)
+            else {
+                emit(ui, json!({"type":"filterError"}));
+                return Ok(());
+            };
+            if let Some(fields) = spec.as_object_mut() {
+                fields.remove("id");
+            }
+            self.store.delete_filter(account, id, &spec.to_string()).map(|op| Some(op.0))
+        };
+        if let Ok(op) = op {
+            emit(ui, json!({"type":"filterChange","account":account.0,"id":id,"op":op}));
+            if let Some((tx, _)) = self.workers.get(&account) {
+                let _ = tx.send(Network::Flush);
+            }
+        } else {
+            emit(ui, json!({"type":"filterError"}));
+        }
+        Ok(())
     }
 
     fn compose(
@@ -1199,6 +1233,20 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
 
 impl Session {
     fn deliver_outgoing(&mut self, ui: &Ui) {
+        let mut filters_changed = false;
+        while self.gmail.failure.is_none() {
+            match self.store.dispatch_filter(self.account, now_ms(), |write| self.gmail.fetch(&write.request())) {
+                Ok(Some(_)) => filters_changed = true,
+                Ok(None) => break,
+                Err(_) => {
+                    emit(ui, json!({"type":"filterError"}));
+                    break;
+                }
+            }
+        }
+        if filters_changed && self.directory().is_ok() {
+            emit(ui, json!({"type":"filtersUpdated"}));
+        }
         if self.flush_outgoing().is_err() {
             emit(
                 ui,
@@ -1297,7 +1345,20 @@ impl Session {
             .filter_map(|l| Some((l["id"].as_str()?, l["name"].as_str()?)))
             .collect();
         names.sort_by_key(|(_, name)| *name);
-        // An unavailable settings endpoint must not prevent mail and label refresh.
+        // Gmail omits an empty collection. Keep the previous cache on failed calls.
+        for (request, field, key) in [
+            (Request::FiltersList, "filter", "filters"),
+            (Request::ForwardingAddresses, "forwardingAddresses", "forwarding"),
+        ] {
+            if let Ok(response) = self.gmail.fetch(&request)
+                && let Ok(mut data) = serde_json::from_str::<serde_json::Map<String, Value>>(&response)
+            {
+                let items = data.remove(field).unwrap_or_else(|| json!([]));
+                if items.is_array() {
+                    self.store.set_setting(&format!("{prefix}{key}"), &items.to_string()).map_err(err)?;
+                }
+            }
+        }
         if let Ok(response) = self.gmail.fetch(&Request::SendAsList)
             && let Ok(data) = serde_json::from_str::<Value>(&response)
             && let Some(addresses) = data["sendAs"].as_array()
@@ -1305,7 +1366,9 @@ impl Session {
             let aliases: Vec<_> = addresses
                 .iter()
                 .filter(|a| a["isPrimary"] == true || a["verificationStatus"] == "accepted")
-                .filter_map(|a| Some(json!({"email":a["sendAsEmail"].as_str()?,"name":a["displayName"]})))
+                .filter_map(|a| {
+                    Some(json!({"email":a["sendAsEmail"].as_str()?,"name":a["displayName"],"signature":a["signature"]}))
+                })
                 .collect();
             self.store.set_setting(&format!("{prefix}sendAs"), &json!(aliases).to_string()).map_err(err)?;
         }

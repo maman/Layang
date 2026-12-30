@@ -90,7 +90,7 @@ fn forwarding_requires_an_accepted_destination_before_posting() {
             {"forwardingEmail":"ready@example.invalid","verificationStatus":"accepted"}
         ]})
         .to_string()),
-        Request::CreateForwardingFilter { .. } => {
+        Request::FilterCreate { .. } => {
             assert_eq!(request.path(), "settings/filters?fields=id");
             created.push(serde_json::from_str::<Value>(&request.body().unwrap()).unwrap());
             Ok(json!({"id":"f1"}).to_string())
@@ -376,11 +376,11 @@ impl MockGmail {
             }
             Request::FilterDelete { id } => self.filters.remove(id).map(|_| String::new()).ok_or(ApiError::NotFound),
             Request::SendAsList
+            | Request::FiltersList
             | Request::SaveDraft { .. }
             | Request::Send { .. }
             | Request::DiscardDraft { .. }
             | Request::ForwardingAddresses
-            | Request::CreateForwardingFilter { .. }
             | Request::MessageFull { .. }
             | Request::AttachmentGet { .. }
             | Request::Watch { .. } => Err(ApiError::Permanent(400)),
