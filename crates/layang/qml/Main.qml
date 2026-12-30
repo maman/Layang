@@ -264,6 +264,7 @@ Kirigami.ApplicationWindow {
             case "folder":
                 if (e.label === window.viewId) {
                     empty.searchState = e.searchState ?? ""
+                    threads.hasMore = e.more ?? false
                     threads.reset(e.count, false)
                 }
                 break
@@ -582,6 +583,36 @@ Kirigami.ApplicationWindow {
                 ThreadList {
                     id: threads
                     anchors.fill: parent
+                    footer: hasMore || (count && empty.searchState === "pending" && window.query) ? searchFooter : null
+                    Component {
+                        id: searchFooter
+                        Item {
+                            width: threads.width
+                            height: Math.round(2.5 * Kirigami.Units.gridUnit)
+                            RowLayout {
+                                anchors.centerIn: parent
+                                visible: empty.searchState === "pending"
+                                spacing: Kirigami.Units.smallSpacing
+                                QQC.BusyIndicator {
+                                    Layout.preferredWidth: 16
+                                    Layout.preferredHeight: 16
+                                    running: visible
+                                }
+                                QQC.Label { text: qsTr("Searching Gmail…"); color: window.secondary }
+                            }
+                            QQC.Button {
+                                id: moreButton
+                                anchors.centerIn: parent
+                                visible: empty.searchState !== "pending"
+                                text: qsTr("Load More")
+                                activeFocusOnTab: true
+                                onActiveFocusChanged: if (activeFocus) threads.positionViewAtEnd()
+                                Keys.onReturnPressed: click()
+                                Keys.onEnterPressed: click()
+                                onClicked: mailbox.load_more()
+                            }
+                        }
+                    }
                     accounts: window.accounts
                     secondary: window.secondary
                     selectedThread: reader.thread

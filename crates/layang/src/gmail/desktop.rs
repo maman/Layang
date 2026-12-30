@@ -11,7 +11,7 @@ use cxx_qt::{CxxQtThread, CxxQtType, Initialize, Threading};
 use cxx_qt_lib::QString;
 use engine::model::{AccountKey, INBOX, Intent, LabelChange, Labels, OpId, StoreEvent, ThreadKey, ThreadRow};
 use engine::oauth::{self, OAuthError};
-use engine::store::{Reader, Store};
+use engine::store::{Reader, SEARCH_PAGE, Store};
 use engine::sync::{self, ApiError, Request};
 use serde_json::{Value, json};
 
@@ -49,6 +49,8 @@ mod ffi {
         #[qinvokable]
         fn search(self: &Mailbox, query: &QString);
         #[qinvokable]
+        fn load_more(self: &Mailbox);
+        #[qinvokable]
         fn suggest(self: &Mailbox, prefix: &QString);
         #[qinvokable]
         fn undo(self: &Mailbox, op: i64);
@@ -70,6 +72,7 @@ enum Command {
     Folder(String, i64, u64),
     Rename(AccountKey, String),
     Search(String, u64),
+    LoadMore(u64),
     Suggest(String),
     Results(AccountKey, Option<ApiError>, u64),
     Connectivity(AccountKey, bool),
@@ -135,6 +138,9 @@ impl ffi::Mailbox {
         self.selection.fetch_add(1, Ordering::Relaxed);
         let view = self.view.fetch_add(1, Ordering::Relaxed) + 1;
         self.send(Command::Search(query.to_string(), view));
+    }
+    fn load_more(&self) {
+        self.send(Command::LoadMore(self.view.load(Ordering::Relaxed)));
     }
     fn suggest(&self, prefix: &QString) {
         self.send(Command::Suggest(prefix.to_string()));
@@ -296,7 +302,7 @@ fn deliver(
 enum Network {
     SignedIn,
     Fetch(String, u64),
-    Search(String, u64),
+    Search(String, u64, Option<String>),
     Refresh,
     Flush,
 }
@@ -326,6 +332,7 @@ fn serve(
         label: String::new(),
         view: 0,
         matches: Vec::new(),
+        search_limit: SEARCH_PAGE,
         searches: BTreeMap::new(),
         offline: std::collections::BTreeSet::new(),
         names: std::collections::BTreeMap::new(),
@@ -440,6 +447,7 @@ struct Cache {
     label: String,
     view: u64,
     matches: Vec<ThreadRow>,
+    search_limit: usize,
     searches: BTreeMap<AccountKey, &'static str>,
     offline: std::collections::BTreeSet<AccountKey>,
     names: std::collections::BTreeMap<AccountKey, Vec<(String, String)>>,
@@ -592,17 +600,18 @@ impl Cache {
                 self.view = view;
                 self.label = format!("~search:{query}");
                 self.searches.clear();
-                for &key in &self.accounts {
-                    let available = self.workers.contains_key(&key) && !self.offline.contains(&key);
-                    self.searches.insert(key, if available { "pending" } else { "offline" });
-                }
-                self.search_page(ui, &query)?;
-                for (key, state) in &self.searches {
-                    if *state == "pending"
-                        && let Some((tx, _)) = self.workers.get(key)
-                    {
-                        let _ = tx.send(Network::Search(query.clone(), view));
-                    }
+                self.matches.clear();
+                self.search_limit = SEARCH_PAGE;
+                return self.search_page(ui, &query, SearchAction::Start);
+            }
+            Command::LoadMore(view) => {
+                if self.view == view
+                    && !self.searches.values().any(|s| *s == "pending")
+                    && let Some(query) = self.label.strip_prefix("~search:").map(str::to_owned)
+                {
+                    self.search_limit = self.matches.len() + SEARCH_PAGE;
+                    self.searches.clear();
+                    return self.search_page(ui, &query, SearchAction::More);
                 }
                 return Ok(());
             }
@@ -616,22 +625,17 @@ impl Cache {
                     self.searches.remove(&key);
                 }
                 if let Some(query) = self.label.strip_prefix("~search:").map(str::to_owned) {
-                    return self.search_page(ui, &query);
+                    return self.search_page(ui, &query, SearchAction::Received);
                 }
             }
             Command::Connectivity(key, online) => {
-                if !online {
-                    self.offline.insert(key);
-                    return Ok(());
-                }
-                self.offline.remove(&key);
-                if self.searches.get(&key) == Some(&"offline")
-                    && let Some(query) = self.label.strip_prefix("~search:").map(str::to_owned)
-                    && let Some((tx, _)) = self.workers.get(&key)
-                {
-                    self.searches.insert(key, "pending");
-                    let _ = tx.send(Network::Search(query.clone(), self.view));
-                    return self.search_page(ui, &query);
+                let changed = if online { self.offline.remove(&key) } else { self.offline.insert(key) };
+                if changed && let Some(query) = self.label.strip_prefix("~search:").map(str::to_owned) {
+                    if !online || self.searches.get(&key) != Some(&"offline") {
+                        return self.search_page(ui, &query, SearchAction::Reload);
+                    }
+                    self.searches.remove(&key);
+                    return self.search_page(ui, &query, SearchAction::Reconnect(key));
                 }
                 return Ok(());
             }
@@ -875,22 +879,75 @@ impl Cache {
         }
         emit_view(ui, self.view, json!({"type":"folders","accounts":directory}));
         if let Some(query) = self.label.strip_prefix("~search:").map(str::to_owned) {
-            return self.search_page(ui, &query);
+            return self.search_page(ui, &query, SearchAction::Reload);
         }
         emit_view(ui, self.view, json!({"type":"folder","label":self.label,"count":total}));
         Ok(())
     }
 
-    fn search_page(&mut self, ui: &Ui, query: &str) -> engine::store::Result<()> {
-        self.matches = self.reader.search(&self.accounts, query, 500)?.unwrap_or_default();
+    fn search_page(&mut self, ui: &Ui, query: &str, action: SearchAction) -> engine::store::Result<()> {
+        let mut page = self.reader.search_page(&self.accounts, query, self.search_limit)?;
+        let more =
+            page.local_more || page.next.keys().any(|k| self.workers.contains_key(k) && !self.offline.contains(k));
+        // Keep the prefix in place even when Gmail returns a newer thread on a later page.
+        if matches!(action, SearchAction::More | SearchAction::Received) {
+            let seen: std::collections::BTreeSet<_> = self.matches.iter().map(|r| r.thread).collect();
+            self.matches.extend(
+                page.rows
+                    .into_iter()
+                    .filter(|r| !seen.contains(&r.thread))
+                    .take(self.search_limit - self.matches.len()),
+            );
+        } else {
+            self.matches = page.rows;
+        }
+        for &key in &self.accounts {
+            if self.searches.contains_key(&key)
+                || matches!(action, SearchAction::Reload)
+                || matches!(action, SearchAction::Reconnect(k) if k != key)
+            {
+                continue;
+            }
+            let token = if matches!(action, SearchAction::Start | SearchAction::Reconnect(_))
+                && self.search_limit == SEARCH_PAGE
+                && page.first.contains(&key)
+            {
+                None
+            } else if self.search_limit > SEARCH_PAGE
+                && self.matches.len() < self.search_limit
+                && let Some(token) = page.next.remove(&key)
+            {
+                Some(token)
+            } else {
+                continue;
+            };
+            let state = if !self.offline.contains(&key)
+                && let Some((tx, _)) = self.workers.get(&key)
+            {
+                let _ = tx.send(Network::Search(query.to_owned(), self.view, token));
+                "pending"
+            } else {
+                "offline"
+            };
+            self.searches.insert(key, state);
+        }
         let state = ["pending", "offline", "failed"].into_iter().find(|s| self.searches.values().any(|v| v == s));
         emit_view(
             ui,
             self.view,
-            json!({"type":"folder","label":self.label,"count":self.matches.len(),"searchState":state}),
+            json!({"type":"folder","label":self.label,"count":self.matches.len(),"searchState":state,"more":more}),
         );
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+enum SearchAction {
+    Start,
+    More,
+    Received,
+    Reconnect(AccountKey),
+    Reload,
 }
 
 fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selection: &AtomicU64, view: &AtomicU64) {
@@ -914,12 +971,12 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
                 deliver(ui, &session.reader, account, id, generation, body);
                 false
             }
-            Ok(Network::Search(query, generation)) => {
+            Ok(Network::Search(query, generation, token)) => {
                 let current = || view.load(Ordering::Relaxed) == generation;
                 if !current() {
                     continue;
                 }
-                let result = sync::server_search(account, &query, 64, &session.reader, &session.store, &mut |req| {
+                let result = sync::server_search(account, &query, token, &session.reader, &session.store, &mut |req| {
                     if current() { session.gmail.fetch(req) } else { Err(ApiError::Transient) }
                 });
                 if !current() {

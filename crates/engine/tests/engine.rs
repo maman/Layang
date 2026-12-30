@@ -902,13 +902,13 @@ fn bodies_are_stored_compressed_and_searchable_locally_and_server_search_adds_wh
         }
         _ => gmail.handle(r),
     };
-    assert_eq!(engine::sync::server_search(A, query, 20, &db.reader, db.store(), &mut remote).unwrap(), (1, 25));
+    assert_eq!(engine::sync::server_search(A, query, None, &db.reader, db.store(), &mut remote).unwrap(), (1, 25));
     assert_eq!(subjects(query), Some(vec!["budget report".to_owned()]));
     let offline = Reader::open(&db.dir.join("mail.db")).unwrap();
     assert_eq!(offline.search(&[A], " inside   attachment ", 10).unwrap().unwrap()[0].subject, "budget report");
     assert_eq!(offline.search(&[AccountKey(2)], query, 10).unwrap().unwrap(), []);
     assert!(
-        engine::sync::server_search(A, query, 20, &db.reader, db.store(), &mut |_| Err(ApiError::Transient)).is_err()
+        engine::sync::server_search(A, query, None, &db.reader, db.store(), &mut |_| Err(ApiError::Transient)).is_err()
     );
     assert_eq!(subjects(query), Some(vec!["budget report".to_owned()]));
     db.store()
@@ -919,6 +919,84 @@ fn bodies_are_stored_compressed_and_searchable_locally_and_server_search_adds_wh
         })
         .unwrap();
     assert_eq!(subjects(query), Some(vec![]));
+}
+
+#[test]
+fn search_threshold_counts_threads_in_scope_and_reads_local_pages_first() {
+    let db = Db::new("threshold");
+    let b = AccountKey(2);
+    db.store().add_account(b).unwrap();
+    let add = |account, range: std::ops::Range<i64>| {
+        let changes =
+            range.map(|i| HistoryChange::Added(meta(&i.to_string(), &format!("trip {i}"), i, &[INBOX]))).collect();
+        db.store().apply_sync(SyncBatch { account, changes, cursor: None }).unwrap();
+    };
+    let mut calls = Vec::new();
+    for count in [0, 4, 5, 30] {
+        match count {
+            4 => add(A, 0..4),
+            5 => add(b, 4..5),
+            30 => add(A, 5..30),
+            _ => (),
+        }
+        let page = db.reader.search_page(&[A, b], "trip", 25).unwrap();
+        assert_eq!(page.rows.len(), count.min(25));
+        assert_eq!(page.local_more, count > 25);
+        for account in page.first {
+            engine::sync::server_search(account, "trip", None, &db.reader, db.store(), &mut |req| {
+                assert!(req.path().contains("maxResults=25&"));
+                calls.push((count, account));
+                Ok("{}".into())
+            })
+            .unwrap();
+        }
+        if count == 5 {
+            assert_eq!(db.reader.search_page(&[A], "trip", 25).unwrap().first, [A]);
+        }
+    }
+    assert_eq!(calls, [(0, A), (0, b), (4, A), (4, b)]);
+    let page = db.reader.search_page(&[A, b], "trip", 50).unwrap();
+    assert_eq!(page.rows.len(), 30);
+    assert!(!page.local_more && page.next.is_empty());
+}
+
+#[test]
+fn search_continuation_survives_restart_and_appends_without_duplicate_threads() {
+    let db = Db::new("continuation");
+    let query = "train AROUND 3 ticket";
+    let mut remote = |req: &Request| match req {
+        Request::MessagesList { page_token, .. } => {
+            let (range, next) = match page_token.as_deref() {
+                None => (0..25, Some("next/+")),
+                Some("next/+") => (25..50, Some("last")),
+                Some("last") => (49..52, None),
+                _ => return Err(ApiError::Permanent(400)),
+            };
+            let ids: Vec<_> = range.map(|i| json!({"id":i.to_string()})).collect();
+            Ok(json!({"messages":ids,"nextPageToken":next}).to_string())
+        }
+        Request::MessageGet { id } => {
+            Ok(gmail_message(id, id, 1000 - id.parse::<i64>().unwrap(), &[INBOX]).1.to_string())
+        }
+        _ => Err(ApiError::Permanent(400)),
+    };
+    assert_eq!(db.reader.search_page(&[A], query, 25).unwrap().first, [A]);
+    let mut token = None;
+    for count in [25, 50, 52] {
+        engine::sync::server_search(A, query, token, &db.reader, db.store(), &mut remote).unwrap();
+        let reader = Reader::open(&db.dir.join("mail.db")).unwrap();
+        let page = reader.search_page(&[A], query, count).unwrap();
+        assert_eq!(page.first, []);
+        assert_eq!(page.rows.len(), count);
+        assert!(page.rows.iter().enumerate().all(|(i, r)| r.subject == i.to_string()));
+        token = page.next.get(&A).cloned();
+        assert_eq!(token.is_some(), count < 52);
+        assert!(!page.local_more);
+    }
+    let first = db.reader.search_page(&[A], query, 25).unwrap();
+    assert!(first.local_more && first.next.is_empty());
+    db.store().clear_search_hits(A).unwrap();
+    assert_eq!(db.reader.search_page(&[A], query, 25).unwrap().first, [A]);
 }
 
 #[test]
@@ -1004,7 +1082,7 @@ fn local_operators_match_gmail_fixture_before_and_after_server_merge() {
                 }
                 _ => Err(ApiError::Permanent(400)),
             };
-            assert_eq!(engine::sync::server_search(A, q, 20, &db.reader, store, &mut remote).unwrap(), (1, 5));
+            assert_eq!(engine::sync::server_search(A, q, None, &db.reader, store, &mut remote).unwrap(), (1, 5));
             assert_eq!(db.reader.search(&[A], q, 10).unwrap().unwrap(), local, "{q}");
         }
     }

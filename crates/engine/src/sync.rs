@@ -119,7 +119,7 @@ pub enum Request {
     ThreadGet {
         id: String,
     },
-    /// Message ids only, 500 a page, spam and trash included.
+    /// Search pages are smaller than the id-only resync pages.
     MessagesList {
         filter: Option<Filter>,
         page_token: Option<String>,
@@ -191,8 +191,9 @@ impl Request {
             ),
             Request::ThreadGet { id } => format!("threads/{id}?{METADATA}&fields=messages({MESSAGE_FIELDS})"),
             Request::MessagesList { filter, page_token } => format!(
-                "messages?includeSpamTrash={}&maxResults=500&fields=messages(id),nextPageToken{}{}",
+                "messages?includeSpamTrash={}&maxResults={}&fields=messages(id),nextPageToken{}{}",
                 !matches!(filter, Some(Filter::Query(q)) if !crate::search::include_spam_trash(q)),
+                if matches!(filter, Some(Filter::Query(_))) { crate::store::SEARCH_PAGE } else { 500 },
                 filter.as_ref().map_or_else(String::new, |f| format!("&{}", f.param())),
                 page(page_token.as_ref())
             ),
@@ -785,23 +786,21 @@ pub fn fetch_body(
 pub fn server_search(
     account: AccountKey,
     query: &str,
-    max: usize,
+    page_token: Option<String>,
     reader: &crate::store::Reader,
     store: &crate::store::Store,
     fetch: &mut impl FnMut(&Request) -> Result<String, ApiError>,
 ) -> Result<(usize, u32), SyncError> {
     let mut units = 0;
     let query = crate::search::normalize(query);
-    let req = Request::MessagesList { filter: Some(Filter::Query(query.clone())), page_token: None };
+    let append = page_token.is_some();
+    let req = Request::MessagesList { filter: Some(Filter::Query(query.clone())), page_token };
     let page: IdPage = decode(&get(fetch, &mut units, &req)?)?;
     let mut ids = Vec::new();
     let mut changes = Vec::new();
     for ThreadRef { id } in page.messages {
         if reader.has_message(account, &id).map_err(SyncError::Store)? {
             ids.push(id);
-            continue;
-        }
-        if changes.len() >= max {
             continue;
         }
         match get(fetch, &mut units, &Request::MessageGet { id: id.clone() }) {
@@ -817,7 +816,7 @@ pub fn server_search(
         store.apply_sync(SyncBatch { account, changes, cursor: None }).map_err(SyncError::Store)?;
     }
     let n = ids.len();
-    store.search_hits(account, query, ids).map_err(SyncError::Store)?;
+    store.search_hits(account, query, ids, append, page.next_page_token).map_err(SyncError::Store)?;
     Ok((n, units))
 }
 

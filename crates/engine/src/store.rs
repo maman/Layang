@@ -12,6 +12,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 mod drafts;
 mod index;
 pub use drafts::{DraftTransfer, DraftWrite};
+pub use index::{SEARCH_PAGE, SearchPage};
 
 use crate::model::{
     AccountKey, BodyRow, Cause, DueOp, HistoryChange, HistoryId, INBOX, Intent, LabelChange, Labels, MessageMeta, OpId,
@@ -60,6 +61,9 @@ CREATE TABLE IF NOT EXISTS body(msg_key INTEGER PRIMARY KEY, html BLOB, text BLO
 CREATE TABLE IF NOT EXISTS attachment(msg_key INT, part_id TEXT, gm_att_id TEXT, name TEXT, mime TEXT,
   size INT, content_id TEXT, PRIMARY KEY (msg_key, part_id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS setting(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS search_cursor(account_key INT,query_norm TEXT,next_token TEXT,fetched_at INT,
+  PRIMARY KEY(account_key,query_norm)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS cursor_expiry ON search_cursor(fetched_at);
 ";
 
 const CATEGORIES: [(&str, &str); 4] = [
@@ -144,25 +148,100 @@ type Reply<T> = mpsc::Sender<Result<T>>;
 
 /// Requests the store thread serves, in arrival order.
 enum StoreMsg {
-    AddAccount { account: AccountKey, reply: Reply<()> },
-    RegisterAccount { sub: String, email: String, reply: Reply<AccountKey> },
-    BindAccount { account: AccountKey, sub: String, reply: Reply<()> },
-    RemoveAccount { account: AccountKey, reply: Reply<()> },
-    RenameAccount { account: AccountKey, name: String, reply: Reply<()> },
-    Sync { batch: SyncBatch, reply: Reply<()> },
-    SearchHits { account: AccountKey, query: String, ids: Vec<String>, reply: Reply<()> },
-    ClearSearch { account: AccountKey, reply: Reply<()> },
-    Intent { account: AccountKey, thread: ThreadKey, intent: Intent, now: i64, reply: Reply<Option<OpId>> },
-    Undo { op_id: OpId, reply: Reply<Option<OpId>> },
-    Transfer { draft: DraftTransfer, reply: Reply<OpId> },
-    TakeDraft { account: AccountKey, reply: Reply<Option<(OpId, DraftWrite)>> },
-    DraftResult { op_id: OpId, result: drafts::Outcome, now: i64, reply: Reply<()> },
-    WakeDue { now: i64, reply: Reply<usize> },
-    TakeDue { account: AccountKey, now: i64, reply: Reply<Vec<DueOp>> },
-    Complete { op_id: OpId, outcome: OpOutcome, now: i64, reply: Reply<()> },
-    MarkComplete { account: AccountKey, reply: Reply<()> },
-    Bodies { account: AccountKey, bodies: Vec<BodyRow>, now: i64, reply: Reply<()> },
-    SetSetting { key: String, value: String, reply: Reply<()> },
+    AddAccount {
+        account: AccountKey,
+        reply: Reply<()>,
+    },
+    RegisterAccount {
+        sub: String,
+        email: String,
+        reply: Reply<AccountKey>,
+    },
+    BindAccount {
+        account: AccountKey,
+        sub: String,
+        reply: Reply<()>,
+    },
+    RemoveAccount {
+        account: AccountKey,
+        reply: Reply<()>,
+    },
+    RenameAccount {
+        account: AccountKey,
+        name: String,
+        reply: Reply<()>,
+    },
+    Sync {
+        batch: SyncBatch,
+        reply: Reply<()>,
+    },
+    SearchHits {
+        account: AccountKey,
+        query: String,
+        ids: Vec<String>,
+        append: bool,
+        next: Option<String>,
+        reply: Reply<()>,
+    },
+    ClearSearch {
+        account: AccountKey,
+        reply: Reply<()>,
+    },
+    Intent {
+        account: AccountKey,
+        thread: ThreadKey,
+        intent: Intent,
+        now: i64,
+        reply: Reply<Option<OpId>>,
+    },
+    Undo {
+        op_id: OpId,
+        reply: Reply<Option<OpId>>,
+    },
+    Transfer {
+        draft: DraftTransfer,
+        reply: Reply<OpId>,
+    },
+    TakeDraft {
+        account: AccountKey,
+        reply: Reply<Option<(OpId, DraftWrite)>>,
+    },
+    DraftResult {
+        op_id: OpId,
+        result: drafts::Outcome,
+        now: i64,
+        reply: Reply<()>,
+    },
+    WakeDue {
+        now: i64,
+        reply: Reply<usize>,
+    },
+    TakeDue {
+        account: AccountKey,
+        now: i64,
+        reply: Reply<Vec<DueOp>>,
+    },
+    Complete {
+        op_id: OpId,
+        outcome: OpOutcome,
+        now: i64,
+        reply: Reply<()>,
+    },
+    MarkComplete {
+        account: AccountKey,
+        reply: Reply<()>,
+    },
+    Bodies {
+        account: AccountKey,
+        bodies: Vec<BodyRow>,
+        now: i64,
+        reply: Reply<()>,
+    },
+    SetSetting {
+        key: String,
+        value: String,
+        reply: Reply<()>,
+    },
 }
 
 /// Handle to the store thread. Dropping it stops the thread after queued requests.
@@ -224,6 +303,7 @@ impl Store {
                                 let _ = writer.conn.execute_batch(
                                     "PRAGMA optimize;
                                     DELETE FROM search_hit WHERE fetched_at <= unixepoch()-604800;
+                                    DELETE FROM search_cursor WHERE fetched_at <= unixepoch()-604800;
                                     INSERT INTO fts(fts,rank) VALUES('merge',16);",
                                 );
                                 break;
@@ -362,18 +442,11 @@ impl Writer {
                 drop(reply.send(result.map(|_| ()).map_err(Into::into)));
             }
             StoreMsg::Sync { batch, reply } => drop(reply.send(self.apply_sync(&batch))),
-            StoreMsg::SearchHits { account, query, ids, reply } => {
-                drop(reply.send(index::save_hits(&mut self.conn, account, &query, &ids)));
+            StoreMsg::SearchHits { account, query, ids, append, next, reply } => {
+                drop(reply.send(index::save_hits(&mut self.conn, account, &query, &ids, append, next.as_deref())));
             }
             StoreMsg::ClearSearch { account, reply } => {
-                drop(
-                    reply.send(
-                        self.conn
-                            .execute("DELETE FROM search_hit WHERE account_key=?", [account.0])
-                            .map(|_| ())
-                            .map_err(Into::into),
-                    ),
-                );
+                drop(reply.send(index::clear(&mut self.conn, account)));
             }
             StoreMsg::Intent { account, thread, intent, now, reply } => {
                 drop(reply.send(self.intent(account, thread, intent, now)));
@@ -499,6 +572,7 @@ impl Writer {
             [account.0],
         )?;
         for table in [
+            "search_cursor",
             "search_hit",
             "contact",
             "snooze",

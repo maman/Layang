@@ -451,15 +451,15 @@ impl Session {
 
     fn search(&mut self, query: &str) -> Result<(), String> {
         let t = Instant::now();
-        let local = self.reader.search(&[self.account], query, 50).map_err(err)?;
+        let local = self.reader.search_page(&[self.account], query, engine::store::SEARCH_PAGE).map_err(err)?;
         let local_ms = t.elapsed().as_secs_f64() * 1e3;
-        match &local {
-            Some(rows) => println!("local: {} threads in {local_ms:.2} ms", rows.len()),
-            None => println!("local: query needs the server"),
+        println!("local: {} threads in {local_ms:.2} ms", local.rows.len());
+        if local.first.is_empty() {
+            return Ok(());
         }
         let t = Instant::now();
         let (count, units) =
-            sync::server_search(self.account, query, 20, &self.reader, &self.store, &mut |r| self.gmail.fetch(r))
+            sync::server_search(self.account, query, None, &self.reader, &self.store, &mut |r| self.gmail.fetch(r))
                 .map_err(err)?;
         let merged = self.reader.search(&[self.account], query, 50).map_err(err)?.unwrap_or_default();
         println!(

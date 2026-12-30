@@ -1,8 +1,8 @@
 //! Search projections. Only the writer replaces a Gmail hit set; readers never wait for a request.
 use super::{AccountKey, Connection, Reader, Result, Store, StoreMsg, ThreadKey, ThreadRow, params};
 use crate::search;
-use rusqlite::{functions::FunctionFlags, params_from_iter, types::Value};
-use std::collections::BTreeSet;
+use rusqlite::{OptionalExtension, functions::FunctionFlags, params_from_iter, types::Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn register(conn: &Connection) -> Result<()> {
     conn.create_scalar_function(
@@ -60,8 +60,15 @@ pub(super) fn contacts(conn: &Connection, account: AccountKey, from: &str, to: &
 }
 
 impl Store {
-    pub(crate) fn search_hits(&self, account: AccountKey, query: String, ids: Vec<String>) -> Result<()> {
-        self.call(|reply| StoreMsg::SearchHits { account, query, ids, reply })
+    pub(crate) fn search_hits(
+        &self,
+        account: AccountKey,
+        query: String,
+        ids: Vec<String>,
+        append: bool,
+        next: Option<String>,
+    ) -> Result<()> {
+        self.call(|reply| StoreMsg::SearchHits { account, query, ids, append, next, reply })
     }
 
     pub fn clear_search_hits(&self, account: AccountKey) -> Result<()> {
@@ -69,17 +76,37 @@ impl Store {
     }
 }
 
-pub(super) fn save_hits(conn: &mut Connection, account: AccountKey, query: &str, ids: &[String]) -> Result<()> {
+pub(super) fn clear(conn: &mut Connection, account: AccountKey) -> Result<()> {
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM search_hit WHERE account_key=? AND query_norm=?", params![account.0, query])?;
+    tx.execute("DELETE FROM search_hit WHERE account_key=?", [account.0])?;
+    tx.execute("DELETE FROM search_cursor WHERE account_key=?", [account.0])?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn save_hits(
+    conn: &mut Connection,
+    account: AccountKey,
+    query: &str,
+    ids: &[String],
+    append: bool,
+    next: Option<&str>,
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    if !append {
+        tx.execute("DELETE FROM search_hit WHERE account_key=? AND query_norm=?", params![account.0, query])?;
+    }
     // A queued archive must win over a stale in:inbox result from Gmail.
     tx.execute(
         "INSERT INTO search_hit
         SELECT ?1,?2,m.thread_key,unixepoch(),max(m.internal_ts) FROM json_each(?3) hit
         CROSS JOIN message m ON m.account_key=?1 AND m.gm_id=hit.value
-        WHERE m.labels_visible=m.labels_server GROUP BY m.thread_key",
+        WHERE m.labels_visible=m.labels_server GROUP BY m.thread_key
+        ON CONFLICT(account_key,query_norm,thread_key) DO UPDATE SET
+          sort_ts=max(search_hit.sort_ts,excluded.sort_ts),fetched_at=excluded.fetched_at",
         params![account.0, query, serde_json::json!(ids).to_string()],
     )?;
+    tx.execute("INSERT OR REPLACE INTO search_cursor VALUES(?,?,?,unixepoch())", params![account.0, query, next])?;
     tx.commit()?;
     Ok(())
 }
@@ -108,7 +135,47 @@ const HITS: &str = "SELECT h.sort_ts,t.thread_key,t.subject,t.participants,t.sni
     FROM search_hit h JOIN thread t ON t.thread_key=h.thread_key AND t.account_key=h.account_key
     WHERE h.account_key=? AND h.query_norm=? AND h.fetched_at>unixepoch()-604800 ORDER BY 1 DESC,2 DESC LIMIT ?";
 
+pub const SEARCH_PAGE: usize = 25;
+
+#[derive(Debug)]
+pub struct SearchPage {
+    pub rows: Vec<ThreadRow>,
+    pub local_more: bool,
+    pub first: Vec<AccountKey>,
+    pub next: BTreeMap<AccountKey, String>,
+}
+
 impl Reader {
+    /// Look one thread past the visible prefix. Gmail's page size counts messages,
+    /// so neither a full response nor its length tells us whether another thread exists.
+    pub fn search_page(&self, accounts: &[AccountKey], query: &str, limit: usize) -> Result<SearchPage> {
+        let query = search::normalize(query);
+        let mut rows = self.search(accounts, &query, limit + 1)?.unwrap_or_default();
+        let local_more = rows.len() > limit;
+        rows.truncate(limit);
+        let server_only = search::parse(&query).is_none();
+        let mut first = Vec::new();
+        let mut next = BTreeMap::new();
+        let mut cursor = self.conn.prepare_cached(
+            "SELECT next_token FROM search_cursor
+            WHERE account_key=?1 AND query_norm=?2 AND fetched_at>unixepoch()-604800",
+        )?;
+        for &account in accounts {
+            let saved: Option<Option<String>> = cursor.query_row(params![account.0, query], |r| r.get(0)).optional()?;
+            if server_only {
+                if saved.is_none() && !self.conn.prepare_cached("SELECT 1 FROM search_hit WHERE account_key=? AND query_norm=? AND fetched_at>unixepoch()-604800")?.exists(params![account.0,query])? {
+                    first.push(account);
+                }
+            } else if rows.len() < 5 {
+                first.push(account);
+            }
+            if let Some(Some(token)) = saved {
+                next.insert(account, token);
+            }
+        }
+        Ok(SearchPage { rows, local_more, first, next })
+    }
+
     pub fn search_plan(&self, accounts: &[AccountKey], query: &str, limit: usize) -> Result<Vec<String>> {
         let mut lines = Vec::new();
         if let Some(q) = search::parse(query) {
