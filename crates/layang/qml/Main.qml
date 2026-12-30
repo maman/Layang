@@ -578,6 +578,7 @@ Kirigami.ApplicationWindow {
                         }
                         QQC.Label {
                             Layout.fillWidth: true
+                            Layout.minimumWidth: 0
                             visible: window.wideScreen && !threads.multi
                             text: "· " + (window.scope ? window.currentAccount?.displayName ?? "" : qsTr("All Accounts"))
                             textFormat: Text.PlainText
@@ -591,7 +592,6 @@ Kirigami.ApplicationWindow {
                     Tool { visible: threads.multi; icon.name: "edit-delete"; text: qsTr("Delete"); onClicked: window.change("delete") }
                     Tool { visible: threads.multi; icon.name: "tag"; text: qsTr("Apply Labels…"); onClicked: window.command("labels") }
                     Tool { visible: threads.multi; icon.name: "mail-mark-read"; text: qsTr("Mark as Read"); onClicked: window.change("read") }
-                    Tool { visible: !window.wideScreen && !threads.multi; icon.name: "search"; text: qsTr("Search"); onClicked: window.activateSearch() }
                     Tool {
                         id: createFilter
                         visible: !threads.multi && !!window.query && search.text.trim() === window.query && window.accounts.length > 0
@@ -616,11 +616,12 @@ Kirigami.ApplicationWindow {
                             }
                         }
                     }
+                    Tool { visible: !window.wideScreen && !threads.multi; icon.name: "search"; text: qsTr("Search"); onClicked: window.activateSearch() }
                     Tool {
                         visible: !threads.multi
                         icon.name: "view-filter"
                         text: qsTr("Filter")
-                        display: window.wideScreen && !createFilter.visible ? QQC.AbstractButton.TextBesideIcon : QQC.AbstractButton.IconOnly
+                        display: window.wideScreen ? QQC.AbstractButton.TextBesideIcon : QQC.AbstractButton.IconOnly
                         onClicked: operators.open()
                     }
                     Tool {
@@ -727,11 +728,7 @@ Kirigami.ApplicationWindow {
                                 anchors.centerIn: parent
                                 visible: empty.searchState === "pending"
                                 spacing: Kirigami.Units.smallSpacing
-                                QQC.BusyIndicator {
-                                    Layout.preferredWidth: 16
-                                    Layout.preferredHeight: 16
-                                    running: visible
-                                }
+                                Spinner { running: visible }
                                 QQC.Label { text: qsTr("Searching Gmail…"); color: window.secondary }
                             }
                             QQC.Button {

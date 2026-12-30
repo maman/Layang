@@ -300,6 +300,10 @@ fn emit_view(ui: &Ui, view: u64, event: Value) {
 
 fn status(ui: &Ui, account: AccountKey, state: &str) {
     emit(ui, json!({"type":"status","account":account.0,"state":state}));
+    if matches!(state, "ok" | "offline") {
+        let online = state == "ok";
+        let _ = ui.queue(move |mail| mail.send(Command::Connectivity(account, online)));
+    }
 }
 
 fn failure_state(error: ApiError) -> &'static str {
@@ -1186,6 +1190,9 @@ impl Cache {
             self.matches = page.rows;
         }
         for &key in &self.accounts {
+            if self.offline.contains(&key) && self.searches.get(&key) == Some(&"pending") {
+                self.searches.insert(key, "offline");
+            }
             if self.searches.contains_key(&key)
                 || matches!(action, SearchAction::Reload)
                 || matches!(action, SearchAction::Reconnect(k) if k != key)
@@ -1344,7 +1351,6 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
                 }
                 if session.gmail.failure.is_none() {
                     status(ui, account, if ok { "ok" } else { "offline" });
-                    let _ = ui.queue(move |mail| mail.send(Command::Connectivity(account, ok)));
                 }
                 next = Instant::now() + Duration::from_secs(if ok { 15 } else { 60 });
                 let contacts = if ok && (manual || Instant::now() >= people_due) {
@@ -1411,9 +1417,6 @@ impl Session {
         let account = self.account;
         if let Some(error) = self.gmail.failure {
             status(ui, account, failure_state(error));
-            if error == ApiError::Transient {
-                let _ = ui.queue(move |mail| mail.send(Command::Connectivity(account, false)));
-            }
         }
         if reload {
             let _ = ui.queue(|mail| mail.send(Command::Reload));
