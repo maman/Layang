@@ -30,7 +30,7 @@ Kirigami.ApplicationWindow {
     readonly property var senders: {
         const result = []
         for (const a of accounts) {
-            const primary = a.aliases.find(s => s.email === a.email) ?? {email: a.email}
+            const primary = a.aliases.find(s => s.email === a.email) ?? {email: a.email, photoUrl: a.photoUrl}
             for (const s of [primary].concat(a.aliases.filter(s => s.email !== a.email))) {
                 if (s.email.includes("@")) result.push(Object.assign({}, s, {
                     account: a.key, tint: a.tint, id: a.key + ":" + s.email
@@ -44,6 +44,8 @@ Kirigami.ApplicationWindow {
     readonly property var folders: currentAccount?.labels ?? []
     property bool firstRun: false
     property int authAccount: 0
+    property var driveAccounts: []
+    property int driveIndex: 0
     property var states: ({})
     readonly property string syncStatus: firstRun ? "firstRun" : states[currentAccount?.key] ?? ""
     property string query: ""
@@ -51,6 +53,7 @@ Kirigami.ApplicationWindow {
     property bool changing: false
     property int nextComposer: 0
     property double undoId: -1
+    property var undoReply: null
     readonly property string viewId: query ? "~search:" + query : folderId
     readonly property string folderTitle: query ? qsTr("Search") : folders.find(f => f.id === folderId)?.name ?? qsTr("Inbox")
     readonly property color secondary: palette.base.hslLightness > 0.5 ? "#687989" : "#a8b9c6"
@@ -161,7 +164,8 @@ Kirigami.ApplicationWindow {
     }
     function undo() {
         if (undoId < 0) return
-        mailbox.undo(undoId)
+        if (undoReply) mailbox.rsvp(undoReply.account, undoReply.id, "", undoId)
+        else mailbox.undo(undoId)
         undoId = -1
         undoTimer.stop()
     }
@@ -209,6 +213,7 @@ Kirigami.ApplicationWindow {
                     const e = JSON.parse(json)
                     if (e.type === "compose" && e.key === composer.localId)
                         composer.acknowledge(e.mode, e.error)
+                    if (e.type === "suggestions" && e.account) composer.editor.showSuggestions(e)
                 }
             }
         }
@@ -227,6 +232,12 @@ Kirigami.ApplicationWindow {
             undoSendSeconds: preferences.undoSendSeconds
             onAction: (name, data) => {
                 if (name === "renameAccount") mailbox.rename_account(data.account, data.name)
+                else if (name === "allowContacts") {
+                    settings.item.hide()
+                    window.requestActivate()
+                    window.authAccount = data.key
+                    mailbox.signin(data.key, false)
+                }
                 else if (name === "addAccount" || name === "removeAccount") {
                     settings.item.hide()
                     window.requestActivate()
@@ -234,12 +245,14 @@ Kirigami.ApplicationWindow {
                 }
                 else if (name === "setSetting" && data.key === "sender") preferences.sender = data.value
                 else if (name === "setSetting" && data.key === "undoSendSeconds") preferences.undoSendSeconds = data.value
-                // Mock until the engine has Drive incremental authorization: show the first account's browser wait.
-                else if (name === "setSetting" && data.key === "syncSnoozesAndSettings" && data.value && window.accounts.length)
-                    settings.item.driveRequest = {accountName: window.accounts[0].aliases[0]?.name || window.accounts[0].displayName,
-                        accountEmail: window.accounts[0].email, accountIndex: 1, accountCount: window.accounts.length,
-                        url: "https://accounts.google.com/o/oauth2/v2/auth?scope=https://www.googleapis.com/auth/drive.appdata&include_granted_scopes=true"}
-                else if (name === "cancelDriveSync") settings.item.driveRequest = null
+                else if (name === "setSetting" && data.key === "syncSnoozesAndSettings" && data.value && window.accounts.length) {
+                    window.driveAccounts = window.accounts.slice()
+                    window.driveIndex = 0
+                    mailbox.signin(window.driveAccounts[0].key, true)
+                } else if (name === "cancelDriveSync") {
+                    settings.item.driveRequest = null
+                    mailbox.cancel_auth()
+                }
                 else showPassiveNotification(qsTr("This action is not available yet."))
             }
         }
@@ -267,7 +280,7 @@ Kirigami.ApplicationWindow {
         account: window.account
         onAction: (name, data) => {
             switch (name) {
-            case "continueInBrowser": case "signInAgain": case "retryAuth": mailbox.signin(window.authAccount); break
+            case "continueInBrowser": case "signInAgain": case "retryAuth": mailbox.signin(window.authAccount, false); break
             case "removeAccount": mailbox.remove_account(window.authAccount); break
             case "cancelAuth": mailbox.cancel_auth(); break
             case "menu": sidebar.openMenu(onboarding); break
@@ -290,7 +303,7 @@ Kirigami.ApplicationWindow {
                 }
                 break
             case "suggestions":
-                if (search.activeFocus && search.text.trim() !== window.query && search.prefix === e.prefix && e.items.length) {
+                if (!e.account && search.activeFocus && search.text.trim() !== window.query && search.prefix === e.prefix && e.items.length) {
                     suggestions.items = e.items
                     suggestions.open()
                 }
@@ -329,7 +342,21 @@ Kirigami.ApplicationWindow {
             }
             case "thread": reader.showThread(e); break
             case "body": case "bodyError": reader.showBody(e); break
+            case "refreshInvitation":
+                if (reader.row?.account === e.account && reader.invitation)
+                    mailbox.rsvp(e.account, reader.messageId, "", 0)
+                break
+            case "invitation":
+                if (reader.row?.account === e.account && reader.messageId === e.id) reader.invitation = e.invitation
+                if (e.op) {
+                    window.undoReply = {account: e.account, id: e.id}
+                    window.undoId = e.op
+                    undoTimer.restart()
+                    window.showPassiveNotification(qsTr("Response queued"), 8000, qsTr("Undo"), window.undo)
+                } else if (e.undone) window.showPassiveNotification(qsTr("Response undone"))
+                break
             case "changed": {
+                window.undoReply = null
                 window.changing = false
                 if (threads.multi || ["archive", "delete", "move", "snooze", "spam", "notSpam"].includes(e.action))
                     window.deselect()
@@ -366,10 +393,25 @@ Kirigami.ApplicationWindow {
                 progress.done = e.done
                 break
             case "browser":
-                onboarding.open("waiting", {url: e.url})
+                if (window.driveAccounts.length) {
+                    const a = window.driveAccounts[window.driveIndex]
+                    settings.item.driveRequest = {accountName: a.aliases[0]?.name || a.displayName, accountEmail: a.email,
+                        accountIndex: window.driveIndex + 1, accountCount: window.driveAccounts.length, url: e.url}
+                } else onboarding.open("waiting", {url: e.url})
                 Qt.openUrlExternally(e.url)
                 break
             case "authResult":
+                if (window.driveAccounts.length) {
+                    settings.item.driveRequest = null
+                    if (e.state === "ready" && ++window.driveIndex < window.driveAccounts.length) {
+                        mailbox.signin(window.driveAccounts[window.driveIndex].key, true)
+                    } else {
+                        window.driveAccounts = []
+                        if (e.state !== "cancelled") settings.item.showPassiveNotification(e.state === "ready"
+                            ? qsTr("Drive access granted. Sync is not available yet.") : qsTr("Drive access was not granted. Sync is off."))
+                    }
+                    break
+                }
                 if (e.state === "ready") {
                     onboarding.open("mail")
                     if (window.firstRun) {
@@ -542,7 +584,7 @@ Kirigami.ApplicationWindow {
                 delaySearch: true
                 onPrefixChanged: {
                     suggestions.close()
-                    if (prefix && activeFocus) mailbox.suggest(prefix)
+                    if (prefix && activeFocus) mailbox.suggest(prefix, 0)
                 }
                 onAccepted: window.searchFor(text.trim())
                 QQC.Popup {
@@ -555,11 +597,11 @@ Kirigami.ApplicationWindow {
                         Repeater {
                             model: suggestions.items
                             QQC.ItemDelegate {
-                                required property string modelData
+                                required property var modelData
                                 width: parent.width
-                                text: modelData
+                                text: modelData.email
                                 onClicked: {
-                                    search.text = search.text.slice(0, -search.prefix.length) + modelData
+                                    search.text = search.text.slice(0, -search.prefix.length) + modelData.email
                                     window.searchFor(search.text.trim())
                                 }
                             }
@@ -728,6 +770,7 @@ Kirigami.ApplicationWindow {
             }
             Reader {
                 id: reader
+                offline: window.states[row?.account] === "offline"
                 Layout.fillWidth: true; Layout.fillHeight: true
                 showReplyBar: !window.wideScreen
                 visible: !threads.multi
@@ -735,6 +778,7 @@ Kirigami.ApplicationWindow {
                 secondary: window.secondary
                 onAction: (name, data) => {
                     if (name === "findInAllMail") window.navigate("~all")
+                    else if (name === "rsvp") mailbox.rsvp(reader.row.account, reader.messageId, data.answer, 0)
                     else if (name === "star") window.command("messageStar", data)
                     else window.command(name, data)
                 }

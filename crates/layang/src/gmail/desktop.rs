@@ -11,6 +11,7 @@ use cxx_qt::{CxxQtThread, CxxQtType, Initialize, Threading};
 use cxx_qt_lib::QString;
 use engine::model::{AccountKey, INBOX, Intent, LabelChange, Labels, OpId, StoreEvent, ThreadKey, ThreadRow};
 use engine::oauth::{self, OAuthError};
+use engine::store::calendar::{CalendarRequest, RSVP_DELAY_MS};
 use engine::store::{Reader, SEARCH_PAGE, Store};
 use engine::sync::{self, ApiError, Request};
 use serde_json::{Value, json};
@@ -24,6 +25,7 @@ mod ffi {
         type QString = cxx_qt_lib::QString;
         include!("shell.h");
         fn runLayang() -> i32;
+        fn localEventTime(value: &QString, zone: &QString, end: bool) -> QString;
     }
     extern "RustQt" {
         #[qobject]
@@ -53,13 +55,15 @@ mod ffi {
         #[qinvokable]
         fn load_more(self: &Mailbox);
         #[qinvokable]
-        fn suggest(self: &Mailbox, prefix: &QString);
+        fn suggest(self: &Mailbox, prefix: &QString, account: i64);
+        #[qinvokable]
+        fn rsvp(self: &Mailbox, account: i64, id: &QString, answer: &QString, undo: i64);
         #[qinvokable]
         fn undo(self: &Mailbox, op: i64);
         #[qinvokable]
         fn refresh(self: &Mailbox);
         #[qinvokable]
-        fn signin(self: Pin<&mut Mailbox>, expected: i64);
+        fn signin(self: Pin<&mut Mailbox>, expected: i64, drive: bool);
         #[qinvokable]
         fn remove_account(self: Pin<&mut Mailbox>, account: i64);
         #[qinvokable]
@@ -75,7 +79,8 @@ enum Command {
     Rename(AccountKey, String),
     Search(String, u64),
     LoadMore(u64),
-    Suggest(String),
+    Suggest(String, AccountKey),
+    Rsvp(AccountKey, String, String, i64),
     Results(AccountKey, Option<ApiError>, u64),
     Connectivity(AccountKey, bool),
     Page(u32),
@@ -90,6 +95,7 @@ enum Command {
         expected: AccountKey,
         sub: String,
         email: String,
+        scopes: String,
         token: zeroize::Zeroizing<String>,
         reply: mpsc::Sender<Result<(), OAuthError>>,
     },
@@ -145,8 +151,11 @@ impl ffi::Mailbox {
     fn load_more(&self) {
         self.send(Command::LoadMore(self.view.load(Ordering::Relaxed)));
     }
-    fn suggest(&self, prefix: &QString) {
-        self.send(Command::Suggest(prefix.to_string()));
+    fn suggest(&self, prefix: &QString, account: i64) {
+        self.send(Command::Suggest(prefix.to_string(), AccountKey(account)));
+    }
+    fn rsvp(&self, account: i64, id: &QString, answer: &QString, undo: i64) {
+        self.send(Command::Rsvp(AccountKey(account), id.to_string(), answer.to_string(), undo));
     }
     fn page(&self, offset: u32) {
         self.send(Command::Page(offset));
@@ -189,12 +198,13 @@ impl ffi::Mailbox {
         self.as_mut().rust_mut().document = None;
         self.send(Command::Remove(AccountKey(account)));
     }
-    fn signin(mut self: Pin<&mut Self>, expected: i64) {
+    fn signin(mut self: Pin<&mut Self>, expected: i64, drive: bool) {
         if self.auth.is_some() {
             return;
         }
         let ui = self.qt_thread();
-        let Ok((client, auth)) = super::client().and_then(|c| oauth::begin(&c).map(|a| (c, a)).map_err(err)) else {
+        let Ok((client, auth)) = super::client().and_then(|c| oauth::begin(&c, drive).map(|a| (c, a)).map_err(err))
+        else {
             emit(&ui, json!({"type":"authResult","state":"failed"}));
             return;
         };
@@ -205,6 +215,9 @@ impl ffi::Mailbox {
             engine_heap::tag_thread();
             let result = super::Http::new().map_err(|_| OAuthError::Api(ApiError::Transient)).and_then(|http| {
                 auth.finish(&http, &client, Duration::from_mins(15), |signed| {
+                    if drive && !signed.scopes.split_whitespace().any(|s| s == oauth::DRIVE_SCOPE) {
+                        return Err(OAuthError::Denied("Drive access was not granted".into()));
+                    }
                     let (reply, result) = mpsc::channel();
                     commands
                         .ok_or(OAuthError::Storage)?
@@ -212,6 +225,7 @@ impl ffi::Mailbox {
                             expected: AccountKey(expected),
                             sub: signed.sub.clone(),
                             email: signed.email.clone(),
+                            scopes: signed.scopes.clone(),
                             token: signed.refresh_token.clone(),
                             reply,
                         })
@@ -266,6 +280,22 @@ fn failure_state(error: ApiError) -> &'static str {
     }
 }
 
+fn invitation(reader: &Reader, account: AccountKey, id: &str) -> engine::store::Result<Value> {
+    let Some(mut event) = reader.invitation(account, id)? else { return Ok(Value::Null) };
+    for (start, end, zone, end_zone) in [
+        (&mut event.start, &mut event.end, &event.timezone, &event.end_timezone),
+        (&mut event.previous_start, &mut event.previous_end, &event.previous_timezone, &event.previous_end_timezone),
+    ] {
+        let finish_zone = if end_zone.is_empty() { zone } else { end_zone };
+        *start = ffi::localEventTime(&QString::from(start.as_str()), &QString::from(zone.as_str()), false).to_string();
+        *end =
+            ffi::localEventTime(&QString::from(end.as_str()), &QString::from(finish_zone.as_str()), true).to_string();
+    }
+    let mut data = json!(event);
+    data["photoUrl"] = json!(reader.photo_url(account, &event.organizer)?);
+    Ok(data)
+}
+
 fn deliver(
     ui: &Ui,
     reader: &Reader,
@@ -274,6 +304,7 @@ fn deliver(
     generation: u64,
     body: Option<(Option<String>, String)>,
 ) {
+    let invite = invitation(reader, account, &id).ok();
     let attachments: Vec<_> = reader
         .attachments(account, &id)
         .unwrap_or_default()
@@ -297,7 +328,7 @@ fn deliver(
             };
             let blocked = content.contains(" data-blocked-image=\"");
             mail.as_mut().rust_mut().document = Some((url.clone(), QString::from(content)));
-            json!({"type":"body", "id":id, "url":url, "attachments":attachments, "imagesBlocked":blocked})
+            json!({"type":"body", "id":id, "url":url, "attachments":attachments, "imagesBlocked":blocked,"invitation":invite})
         } else {
             json!({"type":"bodyError", "id":id})
         };
@@ -307,6 +338,7 @@ fn deliver(
 
 enum Network {
     SignedIn,
+    RsvpDue,
     Fetch(String, u64),
     Search(String, u64, Option<String>),
     Refresh,
@@ -478,6 +510,10 @@ impl Cache {
         let target = ui.clone();
         let worker = std::thread::spawn(move || {
             engine_heap::tag_thread();
+            #[cfg(debug_assertions)]
+            if let Ok(script) = std::env::var("LAYANG_FIXTURE") {
+                return fixture_network(&target, key, &rx, &script);
+            }
             let session = state_dir()
                 .and_then(|dir| Reader::open(&dir.join("mail.db")).map_err(err))
                 .and_then(|reader| Session::for_account(key, sub, store, reader));
@@ -496,6 +532,7 @@ impl Cache {
         sub: String,
         email: &str,
         token: &str,
+        scopes: &str,
     ) -> Result<(), OAuthError> {
         if expected.0 != 0 && self.reader.account_sub(expected).map_err(|_| OAuthError::Storage)?.as_ref() != Some(&sub)
         {
@@ -503,6 +540,7 @@ impl Cache {
         }
         super::Vault::open().and_then(|vault| vault.save(&sub, token)).map_err(|_| OAuthError::Storage)?;
         let key = self.store.register_account(&sub, email).map_err(|_| OAuthError::Storage)?;
+        self.store.save_scopes(key, scopes).map_err(|_| OAuthError::Storage)?;
         self.start(ui, key, sub);
         Ok(())
     }
@@ -584,6 +622,47 @@ impl Cache {
         Ok(())
     }
 
+    fn rsvp(&self, ui: &Ui, account: AccountKey, id: &str, answer: &str, undo: i64) -> engine::store::Result<()> {
+        let mut op = None;
+        if undo > 0 {
+            self.store.undo_rsvp(OpId(undo), now_ms())?;
+        } else if !answer.is_empty() {
+            op = Some(self.store.rsvp(account, id, answer, now_ms())?.0);
+            if let Some((tx, _)) = self.workers.get(&account) {
+                let _ = tx.send(Network::RsvpDue);
+            }
+        }
+        emit(
+            ui,
+            json!({"type":"invitation","account":account.0,"id":id,"op":op,"undone":undo>0,
+                    "invitation":invitation(&self.reader,account,id)?}),
+        );
+        Ok(())
+    }
+
+    fn suggest(&self, ui: &Ui, prefix: &str, account: AccountKey) -> engine::store::Result<()> {
+        let mut matches = Vec::new();
+        let keys = if account.0 == 0 { &self.accounts[..] } else { std::slice::from_ref(&account) };
+        for &key in keys {
+            matches.extend(self.reader.suggestions(key, prefix)?);
+        }
+        matches.sort_by_key(|m| std::cmp::Reverse((m.frequency, m.recent)));
+        let mut seen = std::collections::BTreeSet::new();
+        let items: Vec<_> = matches
+            .into_iter()
+            .filter(|m| seen.insert(m.address.to_ascii_lowercase()))
+            .take(8)
+            .map(|m| json!({"email":m.address,"name":m.name,"photoUrl":m.photo}))
+            .collect();
+        let event = json!({"type":"suggestions","prefix":prefix,"account":account.0,"items":items});
+        if account.0 == 0 {
+            emit_view(ui, self.view, event);
+        } else {
+            emit(ui, event);
+        }
+        Ok(())
+    }
+
     fn handle(&mut self, ui: &Ui, command: Command) -> engine::store::Result<()> {
         match command {
             Command::Folder(label, account, view) => {
@@ -593,15 +672,8 @@ impl Cache {
                 self.searches.clear();
                 self.matches.clear();
             }
-            Command::Suggest(prefix) => {
-                let mut addresses = std::collections::BTreeSet::new();
-                for &key in &self.accounts {
-                    addresses.extend(self.reader.contact_suggestions(key, &prefix)?);
-                }
-                let items: Vec<_> = addresses.into_iter().take(8).collect();
-                emit_view(ui, self.view, json!({"type":"suggestions","prefix":prefix,"items":items}));
-                return Ok(());
-            }
+            Command::Rsvp(account, id, answer, undo) => return self.rsvp(ui, account, &id, &answer, undo),
+            Command::Suggest(prefix, account) => return self.suggest(ui, &prefix, account),
             Command::Search(query, view) => {
                 self.view = view;
                 self.label = format!("~search:{query}");
@@ -646,8 +718,8 @@ impl Cache {
                 return Ok(());
             }
             Command::Reload => (),
-            Command::SignIn { expected, sub, email, token, reply } => {
-                let result = self.sign_in(ui, expected, sub, &email, &token);
+            Command::SignIn { expected, sub, email, scopes, token, reply } => {
+                let result = self.sign_in(ui, expected, sub, &email, &token, &scopes);
                 drop(token);
                 let _ = reply.send(result);
             }
@@ -722,7 +794,20 @@ impl Cache {
                 .filter(|(key, _)| ids.contains(key))
                 .map(|(_, name)| name)
                 .collect();
+            let mut quoted = false;
+            let first = row
+                .participants
+                .split(|c| {
+                    if c == '"' {
+                        quoted = !quoted;
+                    }
+                    c == ',' && !quoted
+                })
+                .next()
+                .unwrap_or_default();
+            let email = first.rsplit('<').next().unwrap_or_default().trim_end_matches('>');
             rows.push(json!({"account":owner.0,"thread":row.thread.0, "subject":row.subject, "time":row.time,
+                        "photoUrl":self.reader.photo_url(owner,email)?,
                         "participants":row.participants,"snippet":row.snippet,"count":row.msg_count,
                         "unread":row.unread,"starred":ids.contains("STARRED"),"labels":labels,
                         "inbox":ids.contains(INBOX),"labelIds":ids,"woken":row.woken}));
@@ -743,6 +828,7 @@ impl Cache {
                     |(name, email)| (name.trim().trim_matches('"'), email.trim()),
                 );
                 json!({"id":m.gm_id,"from":if from.is_empty() {email} else {from},"email":email,
+                            "photoUrl":self.reader.photo_url(self.opened,email).ok().flatten(),
                             "isMe":!email.is_empty() && email.eq_ignore_ascii_case(&account),"to":m.to,"cc":m.cc,
                             "mailingList":m.mailing_list,"starred":m.labels.contains("STARRED"),
                             "failedSenderDomain":m.failed_sender_domain,
@@ -899,11 +985,20 @@ impl Cache {
                 })
                 .collect();
             self.names.insert(account, names);
-            let aliases: Vec<Value> = self
+            let mut aliases: Vec<Value> = self
                 .account_setting(account, "sendAs")?
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
+            for alias in &mut aliases {
+                if let Some(address) = alias["email"].as_str() {
+                    alias["photoUrl"] = json!(self.reader.photo_url(account, address)?);
+                }
+            }
+            let scopes = self.reader.setting(&format!("{}:scopes", account.0))?;
+            let grants = oauth::Grants::from_scopes(scopes.as_deref().unwrap_or_default());
             directory.push(json!({"key":account.0,"email":email,"displayName":name.as_ref().unwrap_or(&email),
+                "needsConsent":scopes.is_none(),"contacts":grants.contacts,"otherContacts":grants.other_contacts,"calendar":grants.calendar,
+                "photoUrl":self.reader.photo_url(account,&email)?,
                 "localName":name,"labels":labels,"aliases":aliases}));
         }
         emit_view(ui, self.view, json!({"type":"folders","accounts":directory}));
@@ -981,6 +1076,7 @@ fn fixture_network(ui: &Ui, account: AccountKey, rx: &mpsc::Receiver<Network>, s
             emit(ui, json!({"type":"progress", "account":account.0, "done":1240, "total":5000}));
         }
         "quota" => status(ui, account, failure_state(ApiError::Quota)),
+        "offline" => status(ui, account, "offline"),
         "portal" => status(ui, account, failure_state(ApiError::PortalMissing)),
         _ => status(ui, account, "ok"),
     }
@@ -1002,17 +1098,14 @@ enum SearchAction {
 
 fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selection: &AtomicU64, view: &AtomicU64) {
     let account = session.account;
-    #[cfg(debug_assertions)]
-    if let Ok(script) = std::env::var("LAYANG_FIXTURE") {
-        drop(session);
-        return fixture_network(ui, account, rx, &script);
-    }
     let mut next = Instant::now();
     let mut flush = None;
     let mut directory = true;
+    let mut people_due = Instant::now();
+    let mut reply_due = None;
     loop {
         session.gmail.failure = None;
-        let deadline = flush.unwrap_or(next).min(next);
+        let deadline = flush.unwrap_or(next).min(next).min(reply_due.unwrap_or(next));
         let mut outgoing = false;
         let reload = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1042,6 +1135,10 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
                 let _ = ui.queue(move |mail| mail.send(Command::Results(account, error, generation)));
                 false
             }
+            Ok(Network::RsvpDue) => {
+                reply_due = Some(Instant::now() + Duration::from_millis(RSVP_DELAY_MS.unsigned_abs()));
+                continue;
+            }
             Ok(Network::Flush) => {
                 flush = Some(Instant::now() + Duration::from_millis(engine::store::COALESCE_MS.into()));
                 continue;
@@ -1052,6 +1149,9 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
                 session.flush_ops().is_ok_and(|n| n > 0)
             }
             event => {
+                if reply_due == Some(deadline) && event.is_err() {
+                    reply_due = None;
+                }
                 if matches!(event, Ok(Network::SignedIn)) {
                     session.gmail.access = super::AccountAccess::default();
                 }
@@ -1079,16 +1179,47 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
                     let _ = ui.queue(move |mail| mail.send(Command::Connectivity(account, ok)));
                 }
                 next = Instant::now() + Duration::from_secs(if ok { 15 } else { 60 });
-                changed || manual || before != session.reader.history_cursor(account).ok()
+                let contacts = if ok && (manual || Instant::now() >= people_due) {
+                    people_due = Instant::now() + Duration::from_mins(30);
+                    session.sync_contacts()
+                } else {
+                    false
+                };
+                contacts || changed || manual || before != session.reader.history_cursor(account).ok()
             }
         };
-        if outgoing && session.gmail.failure.is_none() && session.flush_outgoing().is_err() {
+        if outgoing && session.gmail.failure.is_none() {
+            session.deliver_outgoing(ui);
+        }
+        session.report_status(ui, reload);
+    }
+}
+
+impl Session {
+    fn deliver_outgoing(&mut self, ui: &Ui) {
+        if self.flush_outgoing().is_err() {
             emit(
                 ui,
                 json!({"type":"error","text":"Gmail did not confirm the change. Check Drafts and Sent before trying again."}),
             );
         }
-        if let Some(error) = session.gmail.failure {
+        if self.gmail.failure.is_none() {
+            let result = self.flush_replies();
+            if result.is_err() {
+                emit(
+                    ui,
+                    json!({"type":"error","text":"Could not confirm the invitation response. Check the event before replying again."}),
+                );
+            }
+            if !matches!(result, Ok(false)) {
+                emit(ui, json!({"type":"refreshInvitation","account":self.account.0}));
+            }
+        }
+    }
+
+    fn report_status(&self, ui: &Ui, reload: bool) {
+        let account = self.account;
+        if let Some(error) = self.gmail.failure {
             status(ui, account, failure_state(error));
             if error == ApiError::Transient {
                 let _ = ui.queue(move |mail| mail.send(Command::Connectivity(account, false)));
@@ -1100,7 +1231,50 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
     }
 }
 
+impl super::Gmail {
+    fn google(&mut self, url: &str, patch: Option<&str>) -> Result<String, ApiError> {
+        self.access.request(
+            || oauth::renew_access(&self.http, &self.client, &self.sub),
+            |token| match patch {
+                Some(body) => self.http.patch_json(url, token, body.to_owned())?.ok(),
+                None => self.http.get(url, token)?.ok(),
+            },
+        )
+    }
+}
+
 impl Session {
+    fn grants(&self) -> oauth::Grants {
+        let scopes = self.reader.setting(&format!("{}:scopes", self.account.0)).ok().flatten();
+        oauth::Grants::from_scopes(scopes.as_deref().unwrap_or_default())
+    }
+
+    fn sync_contacts(&mut self) -> bool {
+        let grants = self.grants();
+        let mut synced = false;
+        for (other, allowed) in [(false, grants.contacts), (true, grants.other_contacts)] {
+            if allowed {
+                synced |= self.store.sync_people(self.account, other, |url| self.gmail.google(url, None)).is_ok();
+            }
+        }
+        synced
+    }
+
+    fn flush_replies(&mut self) -> Result<bool, sync::SyncError> {
+        let key = if self.account == ACCOUNT { "email".to_owned() } else { format!("{}:email", self.account.0) };
+        let Some(email) = self.reader.setting(&key).map_err(sync::SyncError::Store)? else { return Ok(false) };
+        let calendar = self.grants().calendar;
+        let mut changed = false;
+        while self.store.dispatch_rsvp(self.account, &email, calendar, now_ms(), |req| match req {
+            CalendarRequest::Get(url) => self.gmail.google(&url, None),
+            CalendarRequest::Patch(url, body) => self.gmail.google(&url, Some(&body)),
+            CalendarRequest::Gmail(request) => self.gmail.fetch(&request),
+        })? {
+            changed = true;
+        }
+        Ok(changed)
+    }
+
     fn flush_outgoing(&mut self) -> Result<(), sync::SyncError> {
         while self.store.dispatch_compose(self.account, now_ms(), |req| self.gmail.fetch(req))? {}
         Ok(())

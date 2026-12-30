@@ -94,6 +94,7 @@ pub struct Parts {
     pub gm_id: String,
     pub html: Option<TextPart>,
     pub text: Option<TextPart>,
+    pub calendar: Option<TextPart>,
     pub attachments: Vec<AttachmentMeta>,
 }
 
@@ -113,7 +114,7 @@ impl Part {
 /// Parses a `format=full` response into its first HTML part, first plain-text part, and attachments.
 pub fn parse_full(json: &str) -> Result<Parts, BodyError> {
     let m: FullMessage = serde_json::from_str(json).map_err(|e| BodyError::Decode(e.to_string()))?;
-    let mut parts = Parts { gm_id: m.id, html: None, text: None, attachments: Vec::new() };
+    let mut parts = Parts { gm_id: m.id, html: None, text: None, calendar: None, attachments: Vec::new() };
     walk(&m.payload, &mut parts)?;
     Ok(parts)
 }
@@ -122,25 +123,29 @@ fn walk(p: &Part, out: &mut Parts) -> Result<(), BodyError> {
     if !p.parts.is_empty() {
         return p.parts.iter().try_for_each(|c| walk(c, out));
     }
-    let mime = p.mime_type.to_ascii_lowercase();
+    let mime = p.mime_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let calendar = mime == "text/calendar";
     let content_id = p.header("Content-ID").map(|c| c.trim().trim_start_matches('<').trim_end_matches('>').to_owned());
     if let Some(att) = &p.body.attachment_id
-        && (p.is_attachment() || content_id.is_some() || !mime.starts_with("text/"))
+        && (calendar || p.is_attachment() || content_id.is_some() || !mime.starts_with("text/"))
     {
         out.attachments.push(AttachmentMeta {
             part_id: p.id.clone(),
             gm_att_id: att.clone(),
             name: p.filename.clone(),
-            mime,
+            mime: mime.clone(),
             size: p.body.size,
             content_id,
         });
-        return Ok(());
+        if !calendar {
+            return Ok(());
+        }
     }
-    if p.is_attachment() {
+    if p.is_attachment() && !calendar {
         return Ok(());
     }
     let slot = match mime.as_str() {
+        "text/calendar" if p.body.size <= 1_048_576 => &mut out.calendar,
         "text/html" => &mut out.html,
         "text/plain" => &mut out.text,
         _ => return Ok(()),
@@ -149,6 +154,7 @@ fn walk(p: &Part, out: &mut Parts) -> Result<(), BodyError> {
         return Ok(());
     }
     let source = match (&p.body.data, &p.body.attachment_id) {
+        (Some(data), Some(att)) if data.is_empty() => TextSource::Attachment(att.clone()),
         (Some(data), _) => TextSource::Inline(B64.decode(data).map_err(|e| BodyError::Decode(e.to_string()))?),
         (None, Some(att)) => TextSource::Attachment(att.clone()),
         (None, None) => TextSource::Inline(Vec::new()),
@@ -314,6 +320,7 @@ pub fn into_row(
         text_z: zip(&plain)?,
         index_text: index,
         attachments,
+        invitation: None,
     })
 }
 

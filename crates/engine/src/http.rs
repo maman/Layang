@@ -88,6 +88,10 @@ impl Http {
         self.send(Method::PUT, url, Some(bearer), Some(("application/json", json.into())))
     }
 
+    pub fn patch_json(&self, url: &str, bearer: &str, json: String) -> Result<Response, ApiError> {
+        self.send(Method::PATCH, url, Some(bearer), Some(("application/json", json.into())))
+    }
+
     fn send(
         &self,
         method: Method,

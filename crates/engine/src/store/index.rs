@@ -1,6 +1,6 @@
 //! Search projections. Only the writer replaces a Gmail hit set; readers never wait for a request.
 use super::{AccountKey, Connection, Reader, Result, Store, StoreMsg, ThreadKey, ThreadRow, params};
-use crate::search;
+use crate::{model::MessageMeta, search};
 use rusqlite::{OptionalExtension, functions::FunctionFlags, params_from_iter, types::Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,30 +20,55 @@ pub(super) fn register(conn: &Connection) -> Result<()> {
 
 pub(super) fn initialize(conn: &mut Connection) -> Result<()> {
     register(conn)?;
-    if conn.table_exists(None, "search_hit")? {
+    if conn.table_exists(None, "people_cursor")? {
         return Ok(());
     }
     let tx = conn.transaction()?;
-    tx.execute_batch(include_str!("search.sql"))?;
-    tx.execute("INSERT INTO fts(fts) VALUES('rebuild')", [])?;
+    if !tx.table_exists(None, "search_hit")? {
+        tx.execute_batch(include_str!("search.sql"))?;
+        tx.execute("INSERT INTO fts(fts) VALUES('rebuild')", [])?;
+    }
+    tx.execute_batch(super::people::SCHEMA)?;
     {
-        let mut stmt = tx.prepare("SELECT account_key,from_name,recipients FROM message")?;
+        let mut stmt = tx.prepare(
+            "SELECT account_key,gm_id,from_name,recipients,cc,bcc,
+            instr(' '||labels_server||' ',' SENT ')>0,internal_ts FROM message",
+        )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            contacts(&tx, AccountKey(row.get(0)?), &row.get::<_, String>(1)?, &row.get::<_, String>(2)?)?;
+            let fields = [row.get::<_, String>(2)?, row.get(3)?, row.get(4)?, row.get(5)?];
+            project(
+                &tx,
+                AccountKey(row.get(0)?),
+                &row.get::<_, String>(1)?,
+                fields.each_ref().map(String::as_str),
+                row.get::<_, bool>(6)?.then_some(row.get(7)?),
+            )?;
         }
     }
     tx.commit()?;
     Ok(())
 }
 
-pub(super) fn contacts(conn: &Connection, account: AccountKey, from: &str, to: &str) -> Result<()> {
+pub(super) fn contacts(conn: &Connection, account: AccountKey, m: &MessageMeta) -> Result<()> {
+    project(
+        conn,
+        account,
+        &m.gm_id,
+        [&m.from, &m.to, &m.cc, &m.bcc],
+        m.labels.contains("SENT").then_some(m.internal_ts),
+    )
+}
+
+fn project(conn: &Connection, account: AccountKey, id: &str, fields: [&str; 4], sent: Option<i64>) -> Result<()> {
     let mut stmt = conn.prepare_cached(
-        "INSERT INTO contact VALUES(?,?,?) ON CONFLICT DO UPDATE SET name=excluded.name
+        "INSERT INTO contact(account_key,address,name) VALUES(?,?,?) ON CONFLICT DO UPDATE SET name=excluded.name
         WHERE contact.name='' AND excluded.name<>''",
     )?;
-    let mut quoted = false;
-    for field in [from, to] {
+    conn.prepare_cached("DELETE FROM contact_sent WHERE account_key=? AND gm_id=?")?.execute(params![account.0, id])?;
+    let mut insert = conn.prepare_cached("INSERT OR IGNORE INTO contact_sent VALUES(?,?,?,?)")?;
+    for (i, field) in fields.into_iter().enumerate() {
+        let mut quoted = false;
         for item in field.split(|ch| {
             if ch == '"' {
                 quoted = !quoted;
@@ -53,6 +78,9 @@ pub(super) fn contacts(conn: &Connection, account: AccountKey, from: &str, to: &
             let (name, address) = item.trim().strip_suffix('>').and_then(|s| s.rsplit_once('<')).unwrap_or(("", item));
             if address.contains('@') {
                 stmt.execute(params![account.0, address.trim(), name.trim().trim_matches('"')])?;
+                if let Some(ts) = sent.filter(|_| i != 0) {
+                    insert.execute(params![account.0, id, address.trim(), ts])?;
+                }
             }
         }
     }
@@ -221,9 +249,6 @@ impl Reader {
     }
 
     pub fn contact_suggestions(&self, account: AccountKey, prefix: &str) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare_cached(r"SELECT address FROM contact WHERE account_key=?1 AND address LIKE ?2 ESCAPE '\'
-            UNION SELECT address FROM contact WHERE account_key=?1 AND name LIKE ?2 ESCAPE '\' ORDER BY address LIMIT 8")?;
-        let pattern = prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_") + "%";
-        Ok(stmt.query_map(params![account.0, pattern], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+        Ok(self.suggestions(account, prefix)?.into_iter().map(|s| s.address).collect())
     }
 }

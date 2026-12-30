@@ -362,6 +362,8 @@ Item {
                         model: [
                             qsTr("Read, send, label and archive your email"),
                             qsTr("Manage your Gmail filters and signatures"),
+                            qsTr("See your contacts, for photos and address suggestions"),
+                            qsTr("See and answer your calendar invitations"),
                             qsTr("See your name, email address and profile picture")
                         ]
 

@@ -39,6 +39,16 @@ QQC2.ScrollView {
                     text: section.account.displayName
                     textFormat: Text.PlainText
                 }
+                Kirigami.InlineMessage {
+                    Layout.fillWidth: true
+                    Layout.bottomMargin: 8
+                    visible: section.account.needsConsent ?? false
+                    text: qsTr("Allow Layang to use your contacts and calendar.")
+                    actions: [Kirigami.Action {
+                        text: qsTr("Allow")
+                        onTriggered: page.action("allowContacts", section.account)
+                    }]
+                }
                 SettingsCard {
                     ColumnLayout {
                         Layout.fillWidth: true
@@ -82,6 +92,59 @@ QQC2.ScrollView {
                         QQC2.Button {
                             text: qsTr("Remove Account…")
                             onClicked: page.action("removeAccount", section.account)
+                        }
+                    }
+                    FormCard.FormDelegateSeparator { visible: !section.account.needsConsent }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.margins: 14
+                        spacing: 12
+                        visible: !section.account.needsConsent
+                        QQC2.Label { text: qsTr("What Layang can do"); font.bold: true }
+                        Repeater {
+                            model: [
+                                {title: qsTr("Read, send and organize mail"), allowed: true},
+                                {title: qsTr("Contact photos and address suggestions"), allowed: section.account.contacts && section.account.otherContacts,
+                                 reason: section.account.contacts ? qsTr("Other Contacts wasn't allowed. Suggestions use saved contacts and your mail.")
+                                    : section.account.otherContacts ? qsTr("Saved contacts weren't allowed. Suggestions use Other Contacts and your mail.")
+                                    : qsTr("Contacts access wasn't allowed. Suggestions use your mail history.")},
+                                {title: qsTr("Answer invitations in your calendar"), allowed: section.account.calendar,
+                                 reason: qsTr("Calendar access wasn't allowed, so your answers go to the organizer by email.")}
+                            ]
+                            RowLayout {
+                                id: permission
+                                required property var modelData
+                                Layout.fillWidth: true
+                                spacing: 12
+                                Kirigami.Icon {
+                                    Layout.alignment: Qt.AlignTop
+                                    implicitWidth: 16; implicitHeight: 16
+                                    source: permission.modelData.allowed ? "dialog-ok-apply" : "dialog-close"
+                                    color: permission.modelData.allowed ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 2
+                                    QQC2.Label {
+                                        Layout.fillWidth: true
+                                        text: permission.modelData.title
+                                        enabled: !!permission.modelData.allowed
+                                        wrapMode: Text.Wrap
+                                    }
+                                    QQC2.Label {
+                                        Layout.fillWidth: true
+                                        visible: !permission.modelData.allowed
+                                        text: permission.modelData.reason ?? ""
+                                        wrapMode: Text.Wrap
+                                        color: Kirigami.Theme.disabledTextColor
+                                    }
+                                }
+                                QQC2.Button {
+                                    visible: !permission.modelData.allowed
+                                    text: qsTr("Allow…")
+                                    onClicked: page.action("allowContacts", section.account)
+                                }
+                            }
                         }
                     }
                 }

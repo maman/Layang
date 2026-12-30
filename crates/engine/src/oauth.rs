@@ -21,8 +21,35 @@ use crate::vault::{Vault, VaultError};
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+pub const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
 pub const SCOPES: &str = "openid email https://www.googleapis.com/auth/gmail.modify \
-                          https://www.googleapis.com/auth/gmail.settings.basic";
+                          https://www.googleapis.com/auth/gmail.settings.basic \
+                          https://www.googleapis.com/auth/contacts.readonly \
+                          https://www.googleapis.com/auth/contacts.other.readonly \
+                          https://www.googleapis.com/auth/calendar.events.owned";
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Grants {
+    pub contacts: bool,
+    pub other_contacts: bool,
+    pub calendar: bool,
+}
+
+impl Grants {
+    #[must_use]
+    pub fn from_scopes(scopes: &str) -> Self {
+        let mut grants = Self::default();
+        for scope in scopes.split_whitespace() {
+            match scope {
+                "https://www.googleapis.com/auth/contacts.readonly" => grants.contacts = true,
+                "https://www.googleapis.com/auth/contacts.other.readonly" => grants.other_contacts = true,
+                "https://www.googleapis.com/auth/calendar.events.owned" => grants.calendar = true,
+                _ => (),
+            }
+        }
+        grants
+    }
+}
 const GMAIL_SCOPES: [&str; 2] =
     ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.settings.basic"];
 const CALLBACK_HTML: &str = include_str!("oauth-callback.html");
@@ -92,6 +119,7 @@ impl From<std::io::Error> for OAuthError {
 
 /// Tokens from a finished sign-in.
 pub struct SignedIn {
+    pub scopes: String,
     pub refresh_token: Zeroizing<String>,
     pub access: AccessToken,
     /// Google's stable account id, from the id token.
@@ -345,7 +373,7 @@ impl fmt::Debug for Authorization {
 }
 
 /// Starts a sign-in: listens on a random loopback port and builds the consent URL.
-pub fn begin(client: &OAuthClient) -> Result<Authorization, OAuthError> {
+pub fn begin(client: &OAuthClient, drive: bool) -> Result<Authorization, OAuthError> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let redirect_uri = format!("http://127.0.0.1:{}", addr.port());
@@ -356,7 +384,7 @@ pub fn begin(client: &OAuthClient) -> Result<Authorization, OAuthError> {
          &client_id={}&redirect_uri={}&scope={}&code_challenge={}&state={}",
         encode(&client.id),
         encode(&redirect_uri),
-        encode(SCOPES),
+        if drive { encode(&format!("{SCOPES} {DRIVE_SCOPE}")) } else { encode(SCOPES) },
         challenge(&verifier),
         state
     );
@@ -474,6 +502,7 @@ impl Authorization {
         let id_token = tokens.id_token.ok_or_else(|| OAuthError::Decode("no id_token".into()))?;
         let claims = id_claims(&id_token)?;
         Ok(SignedIn {
+            scopes: tokens.scope.unwrap_or_default(),
             refresh_token,
             access: AccessToken { token: tokens.access_token, expires_at: expiry(tokens.expires_in) },
             sub: claims.sub,
@@ -694,7 +723,8 @@ mod tests {
     #[test]
     fn cancellation_wakes_and_ends_the_redirect_wait() {
         let client = OAuthClient::new("id".into(), "secret".into());
-        let auth = begin(&client).unwrap();
+        let auth = begin(&client, false).unwrap();
+        assert!(!auth.url.contains("drive.appdata"));
         let cancel = auth.cancellation();
         let waiting = thread::spawn(move || auth.wait_for_redirect(Duration::from_mins(1)));
         thread::sleep(Duration::from_millis(50));
@@ -705,7 +735,8 @@ mod tests {
     #[test]
     fn denied_redirect_serves_the_denied_page() {
         let client = OAuthClient::new("id".into(), "secret".into());
-        let auth = begin(&client).unwrap();
+        let auth = begin(&client, true).unwrap();
+        assert!(auth.url.contains(&encode(&format!("{SCOPES} {DRIVE_SCOPE}"))));
         let addr = auth.addr;
         let state = auth.state.clone();
         let waiting = thread::spawn(move || auth.wait_for_redirect(Duration::from_secs(5)));

@@ -13,6 +13,7 @@ Kirigami.ApplicationWindow {
     pageStack.globalToolBar.style: Kirigami.ApplicationHeaderStyle.None
 
     property var draft
+    property alias editor: form
     property var accounts: []
     // The main window's sync state. Offline, drafts stay on this computer and Send
     // goes to the Outbox until the connection returns.

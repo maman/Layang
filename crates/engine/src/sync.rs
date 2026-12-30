@@ -798,7 +798,14 @@ pub fn fetch_body(
     };
     let html = read(parts.html)?;
     let text = read(parts.text)?;
-    body::into_row(parts.gm_id, html.as_deref(), text, parts.attachments).map_err(|e| SyncError::Decode(e.to_string()))
+    let calendar = match read(parts.calendar) {
+        Err(SyncError::Api(ApiError::NotFound | ApiError::Permanent(_))) => None,
+        other => other?,
+    };
+    let mut row = body::into_row(parts.gm_id, html.as_deref(), text, parts.attachments)
+        .map_err(|e| SyncError::Decode(e.to_string()))?;
+    row.invitation = calendar.as_deref().and_then(crate::store::calendar::parse);
+    Ok(row)
 }
 
 /// Commit the metadata and the Gmail-only matches before notifying a reader. A failed

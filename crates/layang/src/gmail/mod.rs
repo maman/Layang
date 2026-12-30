@@ -134,7 +134,7 @@ fn signin() -> Result<(), String> {
     // Check availability before browser consent, without keeping the vault unlocked while we wait.
     drop(Vault::open().map_err(err)?);
     let http = Http::new().map_err(err)?;
-    let auth = oauth::begin(&client).map_err(err)?;
+    let auth = oauth::begin(&client, false).map_err(err)?;
     let url_file = dir.join("auth-url");
     write_private(&url_file, &auth.url)?;
     println!("open the URL in {} in a browser on this machine; waiting up to 15 minutes", url_file.display());
@@ -163,7 +163,9 @@ fn save_account(dir: &std::path::Path, signed: &oauth::SignedIn) -> Result<(), o
     if new {
         fs::write(path, &signed.sub).map_err(|_| Storage)?;
     }
-    Ok(())
+    let (store, _) = Store::open(&dir.join("mail.db"), engine_heap::tag_thread).map_err(|_| Storage)?;
+    store.add_account(ACCOUNT).map_err(|_| Storage)?;
+    store.save_scopes(ACCOUNT, &signed.scopes).map_err(|_| Storage)
 }
 
 /// Moves a refresh token saved by the first prototype, as a 0600 file, into the credential

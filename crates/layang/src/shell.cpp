@@ -1,4 +1,5 @@
 #include "shell.h"
+#include "contactphotos.h"
 #include "layang/src/gmail/desktop.cxxqt.h"
 
 #include <kaboutdata.h>
@@ -7,6 +8,7 @@
 #include <QBuffer>
 #include <QIcon>
 #include <QKeyEvent>
+#include <QTimeZone>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickWebEngineProfile>
@@ -17,6 +19,20 @@
 #include <QWebEngineUrlScheme>
 #include <QWebEngineUrlSchemeHandler>
 #include <QtWebEngineQuick/qtwebenginequickglobal.h>
+
+QString localEventTime(const QString &value, const QString &zone, bool end) {
+    if (value.isEmpty()) return {};
+    if (value.size() == 8) {
+        // iCalendar's all-day end is exclusive. It is never shifted between zones.
+        auto date = QDate::fromString(value, "yyyyMMdd");
+        return (end ? date.addDays(-1) : date).toString(Qt::ISODate);
+    }
+    const bool utc = value.endsWith('Z');
+    const auto source = utc ? QTimeZone::utc() : zone.isEmpty() ? QTimeZone::systemTimeZone() : QTimeZone(zone.toUtf8());
+    if (!source.isValid()) return {};
+    const QDateTime time(QDate::fromString(value.left(8), "yyyyMMdd"), QTime::fromString(value.mid(9, 6), "HHmmss"), source);
+    return time.toString(Qt::ISODate);
+}
 
 namespace {
 // WebEngine accepts ShortcutOverride for Find. Route the key before the focused item handles it.
@@ -172,6 +188,7 @@ int runLayang() {
     profile.setUrlRequestInterceptor(&filter);
     profile.installUrlSchemeHandler("mail", &handler);
     QQmlApplicationEngine engine;
+    engine.addImageProvider("people", new ContactPhotos::Provider);
     engine.rootContext()->setContextProperty("findShortcut", KStandardShortcut::find().value(0).toString(QKeySequence::NativeText));
     engine.rootContext()->setContextProperty("layangLicenses", licenses);
     engine.rootContext()->setContextProperty("mailbox", &mailbox);

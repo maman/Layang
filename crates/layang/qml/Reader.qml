@@ -12,6 +12,8 @@ Item {
     property var row: null
     property var messages: []
     property var bodyAttachments: ({})
+    property var invitation: null
+    property bool offline: false
     property string subject: ""
     property string messageId: ""
     property string requestedUrl: ""
@@ -195,6 +197,7 @@ Item {
     }
 
     function switchMessage(id) {
+        invitation = null
         imagesBlocked = false
         loadedUrl = ""
         requestedUrl = ""
@@ -260,6 +263,7 @@ Item {
         }
         failed = false
         imagesBlocked = !!event.imagesBlocked
+        invitation = event.invitation ?? null
         if (event.attachments && typeof event.attachments.length === "number") {
             const attachments = []
             for (let i = 0; i < event.attachments.length; ++i)
@@ -631,6 +635,7 @@ Item {
                                         spacing: 10
                                         Avatar {
                                             size: 26
+                                            photoUrl: entry.modelData.photoUrl ?? ""
                                             name: entry.modelData.from ?? ""
                                         }
                                         QQC.Label {
@@ -678,6 +683,7 @@ Item {
                                         Avatar {
                                             Layout.alignment: Qt.AlignTop
                                             size: 38
+                                            photoUrl: entry.modelData.photoUrl ?? ""
                                             name: entry.modelData.from ?? ""
                                         }
 
@@ -865,6 +871,19 @@ Item {
                                         }
                                     }
 
+                                    Loader {
+                                        Layout.fillWidth: true
+                                        Layout.leftMargin: reader.bodyLeft
+                                        Layout.rightMargin: 14
+                                        Layout.topMargin: 12
+                                        active: entry.expanded && !!reader.invitation
+                                        visible: active
+                                        sourceComponent: InvitationCard {
+                                            event: reader.invitation ?? ({})
+                                            offline: reader.offline
+                                            onRespond: answer => reader.action("rsvp", {answer})
+                                        }
+                                    }
                                     Item {
                                         id: bodyWrap
                                         Layout.fillWidth: true

@@ -235,6 +235,7 @@ ListView {
             y: 7
             size: 32
             name: cell.row?.participants ?? ""
+            photoUrl: cell.row?.photoUrl ?? ""
         }
         QQC.Label {
             id: star

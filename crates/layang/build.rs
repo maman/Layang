@@ -1,8 +1,12 @@
 fn main() {
     #[cfg(feature = "desktop")]
     {
-        let mut builder =
-            cxx_qt_build::CxxQtBuilder::new().qt_module("Gui").qt_module("Widgets").qt_module("Qml").qt_module("Quick");
+        let mut builder = cxx_qt_build::CxxQtBuilder::new()
+            .qt_module("Gui")
+            .qt_module("Widgets")
+            .qt_module("Qml")
+            .qt_module("Quick")
+            .qt_module("Network");
         // The Flatpak BaseApp installs WebEngine outside qmake's QT_INSTALL_LIBS.
         if std::path::Path::new("/app/include/QtWebEngineQuick").is_dir() {
             builder = builder.include_dir("/app/include");

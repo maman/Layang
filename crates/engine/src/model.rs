@@ -166,6 +166,7 @@ pub struct BodyRow {
     /// The text the search index gets for the body column.
     pub index_text: String,
     pub attachments: Vec<AttachmentMeta>,
+    pub invitation: Option<crate::store::calendar::Invitation>,
 }
 
 /// An attachment or inline part, without its data.

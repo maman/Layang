@@ -9,9 +9,11 @@ use std::thread::{self, JoinHandle};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
+pub mod calendar;
 pub mod compose;
 mod drafts;
 mod index;
+pub mod people;
 pub use drafts::{DraftTransfer, DraftWrite};
 pub use index::{SEARCH_PAGE, SearchPage};
 
@@ -154,6 +156,8 @@ type Reply<T> = mpsc::Sender<Result<T>>;
 
 /// Requests the store thread serves, in arrival order.
 enum StoreMsg {
+    Calendar(calendar::Command),
+    People(people::Command),
     Compose {
         draft: compose::Draft,
         reply: Reply<()>,
@@ -303,6 +307,7 @@ impl Store {
         }
         backfill_virtual_labels(&mut conn)?;
         index::initialize(&mut conn)?;
+        calendar::initialize(&conn)?;
         // A crash after POST but before its acknowledgement must not resend mail.
         conn.execute(
             "UPDATE pending_op SET state=?1 WHERE state=?2 AND op_id IN
@@ -361,6 +366,16 @@ impl Store {
     /// Associate the existing legacy cache with its verified subject, never a different one.
     pub fn bind_account(&self, account: AccountKey, sub: &str) -> Result<()> {
         self.call(|reply| StoreMsg::BindAccount { account, sub: sub.to_owned(), reply })
+    }
+
+    pub fn save_scopes(&self, account: AccountKey, scopes: &str) -> Result<()> {
+        let grants = crate::oauth::Grants::from_scopes(scopes);
+        for (other, allowed) in [(false, grants.contacts), (true, grants.other_contacts)] {
+            if !allowed {
+                self.clear_people(account, other)?;
+            }
+        }
+        self.set_setting(&format!("{}:scopes", account.0), scopes)
     }
 
     pub fn remove_account(&self, account: AccountKey) -> Result<()> {
@@ -456,6 +471,8 @@ impl Writer {
     fn handle(&mut self, msg: StoreMsg) {
         // A dropped reply receiver only means the caller stopped waiting.
         match msg {
+            StoreMsg::Calendar(command) => command.apply(self),
+            StoreMsg::People(command) => command.apply(self),
             StoreMsg::Compose { draft, reply } => drop(reply.send(self.compose(&draft))),
             StoreMsg::TakeOutgoing { account, now, reply } => drop(reply.send(self.take_outgoing(account, now))),
             StoreMsg::OutgoingResult { write, result, reply } => drop(reply.send(self.finish_outgoing(&write, result))),
@@ -858,6 +875,7 @@ impl Writer {
                 "INSERT OR REPLACE INTO body VALUES (?1, ?2, ?3, ?4)",
                 params![msg_key, b.html_z, b.text_z, now],
             )?;
+            calendar::store(&tx, msg_key, b)?;
             tx.execute("DELETE FROM attachment WHERE msg_key = ?1", [msg_key])?;
             for a in &b.attachments {
                 tx.execute(
@@ -948,7 +966,7 @@ fn upsert_message(tx: &Transaction<'_>, account: AccountKey, m: &MessageMeta) ->
             ],
         )?;
     }
-    index::contacts(tx, account, &m.from, &m.to)?;
+    index::contacts(tx, account, m)?;
     Ok(ThreadKey(thread))
 }
 

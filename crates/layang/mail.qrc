@@ -13,6 +13,7 @@
     <file>qml/LabelChips.qml</file>
     <file>qml/ThreadList.qml</file>
     <file>qml/Reader.qml</file>
+    <file>qml/InvitationCard.qml</file>
     <file>qml/MailDialogs.qml</file>
     <file>qml/MailDialogsBackground.qml</file>
     <file>qml/MailDialogsButton.qml</file>

@@ -505,7 +505,89 @@ Item {
             bccList = bccList.concat(items)
     }
 
+    function suggest(field, kind) {
+        contacts.close()
+        contacts.field = field
+        contacts.kind = kind
+        if (field.text.trim() && fromChoice?.account) mailbox.suggest(field.text.trim(), fromChoice.account)
+    }
+
+    function showSuggestions(event) {
+        const field = contacts.field
+        if (!field?.activeFocus || event.account !== fromChoice?.account || event.prefix !== field.text.trim()) return
+        contacts.close()
+        if (!event.items.length) return
+        const point = field.mapToItem(root, 0, field.height + 4)
+        contacts.x = Math.min(point.x, root.width - contacts.width - 8)
+        contacts.y = point.y
+        matches.model = event.items
+        matches.currentIndex = 0
+        contacts.open()
+    }
+
+    QQC.Popup {
+        id: contacts
+        property var field
+        property string kind
+        function highlight(text) {
+            const prefix = field?.text.trim() ?? ""
+            const escape = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+            if (!prefix || !text.toLowerCase().startsWith(prefix.toLowerCase())) return escape(text)
+            return "<b>" + escape(text.slice(0, prefix.length)) + "</b>" + escape(text.slice(prefix.length))
+        }
+        width: Math.min(root.width - 16, 360)
+        height: Math.min(4 * 54, matches.count * 54, root.height - y - 8) + 8
+        padding: 4
+        focus: false
+        function choose(person) {
+            close()
+            field.text = ""
+            root.appendRecipients(kind, [{name: person.name, email: person.email, valid: root.isValidEmail(person.email)}])
+            root.scheduleSave()
+            field.forceActiveFocus()
+        }
+        function handle(event) {
+            if (!visible) return false
+            switch (event.key) {
+            case Qt.Key_Down: matches.incrementCurrentIndex(); break
+            case Qt.Key_Up: matches.decrementCurrentIndex(); break
+            case Qt.Key_Escape: close(); break
+            case Qt.Key_Return: case Qt.Key_Enter: case Qt.Key_Tab: choose(matches.model[matches.currentIndex]); break
+            default: return false
+            }
+            event.accepted = true
+            return true
+        }
+        contentItem: ListView {
+            id: matches
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            delegate: QQC.ItemDelegate {
+                id: person
+                required property var modelData
+                required property int index
+                width: matches.width
+                height: 54
+                focusPolicy: Qt.NoFocus
+                highlighted: index === matches.currentIndex
+                onHoveredChanged: if (hovered) matches.currentIndex = index
+                onClicked: contacts.choose(modelData)
+                Accessible.name: modelData.name + " " + modelData.email
+                contentItem: RowLayout {
+                    spacing: 10
+                    Avatar { size: 32; name: person.modelData.name || person.modelData.email; photoUrl: person.modelData.photoUrl ?? "" }
+                    ColumnLayout {
+                        spacing: 1
+                        QQC.Label { Layout.fillWidth: true; textFormat: Text.StyledText; text: contacts.highlight(person.modelData.name || person.modelData.email); elide: Text.ElideRight }
+                        QQC.Label { Layout.fillWidth: true; visible: !!person.modelData.name; textFormat: Text.StyledText; text: contacts.highlight(person.modelData.email); opacity: 0.75; elide: Text.ElideMiddle }
+                    }
+                }
+            }
+        }
+    }
+
     function commitInput(kind) {
+        contacts.close()
         const input = kind === "to" ? toInput : kind === "cc" ? ccInput : bccInput
         if (!input)
             return
@@ -1204,8 +1286,10 @@ Item {
                                     placeholderTextColor: root.dimColor
                                     selectByMouse: true
                                     background: Item {}
+                                    onTextEdited: root.suggest(this, "to")
                                     onEditingFinished: root.commitInput("to")
                                     Keys.onPressed: event => {
+                                        if (contacts.handle(event)) return
                                         if (event.key === Qt.Key_Comma || event.key === Qt.Key_Semicolon) {
                                             root.commitInput("to")
                                             event.accepted = true
@@ -1410,8 +1494,10 @@ Item {
                                     color: root.textColor
                                     selectByMouse: true
                                     background: Item {}
+                                    onTextEdited: root.suggest(this, "cc")
                                     onEditingFinished: root.commitInput("cc")
                                     Keys.onPressed: event => {
+                                        if (contacts.handle(event)) return
                                         if (event.key === Qt.Key_Comma || event.key === Qt.Key_Semicolon) {
                                             root.commitInput("cc")
                                             event.accepted = true
@@ -1583,8 +1669,10 @@ Item {
                                     color: root.textColor
                                     selectByMouse: true
                                     background: Item {}
+                                    onTextEdited: root.suggest(this, "bcc")
                                     onEditingFinished: root.commitInput("bcc")
                                     Keys.onPressed: event => {
+                                        if (contacts.handle(event)) return
                                         if (event.key === Qt.Key_Comma || event.key === Qt.Key_Semicolon) {
                                             root.commitInput("bcc")
                                             event.accepted = true
@@ -1728,6 +1816,7 @@ Item {
                                         Layout.preferredWidth: 18
                                         Layout.preferredHeight: 18
                                         size: 18
+                                        photoUrl: root.fromChoice?.photoUrl ?? ""
                                         name: root.fromChoice ? (root.fromChoice.name || root.fromChoice.email || "") : ""
                                     }
                                     QQC.Label {
@@ -1779,6 +1868,7 @@ Item {
                                                 spacing: 8
                                                 Avatar {
                                                     name: choice.modelData.name || choice.modelData.email
+                                                    photoUrl: choice.modelData.raw.photoUrl ?? ""
                                                     size: 22
                                                     border.color: choice.modelData.raw.tint ?? "transparent"
                                                     border.width: 2
