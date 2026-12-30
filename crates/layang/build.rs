@@ -15,7 +15,10 @@ fn main() {
             builder = builder.qt_module("WebEngineCore").qt_module("WebEngineQuick");
         }
         println!("cargo::rustc-link-lib=KF6CoreAddons");
-        builder = builder.include_dir("/usr/include/KF6/KCoreAddons");
+        println!("cargo::rustc-link-lib=KF6ConfigGui");
+        for module in ["KCoreAddons", "KConfig", "KConfigGui"] {
+            builder = builder.include_dir(format!("/usr/include/KF6/{module}"));
+        }
         builder.file("src/gmail/desktop.rs").qrc("mail.qrc").include_dir("src").cpp_file("src/shell.cpp").build();
     }
 }

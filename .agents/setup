@@ -10,7 +10,7 @@ sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake
     qml6-module-qtquick-shapes qml6-module-org-kde-kirigami qml6-module-org-kde-desktop \
     qml6-module-org-kde-kirigamiaddons-components qml6-module-org-kde-kirigamiaddons-formcard \
     qml6-module-org-kde-kirigamiaddons-datetime qml6-module-org-kde-kirigamiaddons-delegates \
-    libkf6coreaddons-dev qml6-module-org-kde-coreaddons qml6-module-qt-labs-folderlistmodel qt6-svg-plugins fonts-noto-core \
+    libkf6coreaddons-dev libkf6config-dev qml6-module-org-kde-coreaddons qml6-module-qt-labs-folderlistmodel qt6-svg-plugins fonts-noto-core \
     breeze-icon-theme kde-style-breeze plasma-integration gnome-keyring
 
 if ! command -v rustup >/dev/null; then

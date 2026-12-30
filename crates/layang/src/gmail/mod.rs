@@ -255,6 +255,7 @@ impl Gmail {
 
 /// One signed-in account: its Gmail connection and the store.
 struct Session {
+    account: AccountKey,
     gmail: Gmail,
     store: Arc<Store>,
     events: Option<Receiver<StoreEvent>>,
@@ -270,15 +271,31 @@ impl Session {
     fn connect(client: OAuthClient, dir: &std::path::Path) -> Result<Session, String> {
         migrate_token_file(dir, &client)?;
         let sub = fs::read_to_string(dir.join("account")).map_err(|_| "not signed in; run `gmail signin`")?;
-        let http = Http::new().map_err(err)?;
         let db = dir.join("mail.db");
         let (store, events) = Store::open(&db, engine_heap::tag_thread).map_err(err)?;
         store.add_account(ACCOUNT).map_err(err)?;
         let reader = Reader::open(&db).map_err(err)?;
+        let mut session = Self::new(client, ACCOUNT, sub.trim().to_owned(), Arc::new(store), reader)?;
+        session.events = Some(events);
+        Ok(session)
+    }
+
+    #[cfg(feature = "desktop")]
+    fn for_account(account: AccountKey, sub: String, store: Arc<Store>, reader: Reader) -> Result<Session, String> {
+        Self::new(client()?, account, sub, store, reader)
+    }
+
+    fn new(
+        client: OAuthClient,
+        account: AccountKey,
+        sub: String,
+        store: Arc<Store>,
+        reader: Reader,
+    ) -> Result<Session, String> {
         let gmail = Gmail {
             client,
-            http,
-            sub: sub.trim().to_owned(),
+            http: Http::new().map_err(err)?,
+            sub,
             access: AccountAccess::default(),
             bucket: TokenBucket::full(0),
             started: Instant::now(),
@@ -287,7 +304,7 @@ impl Session {
             failure: None,
             timing: None,
         };
-        Ok(Session { gmail, store: Arc::new(store), events: Some(events), reader, new_mail: None })
+        Ok(Session { account, gmail, store, events: None, reader, new_mail: None })
     }
 
     fn sync(&mut self, threads: u32, mut progress: impl FnMut(usize, usize)) -> Result<(), String> {
@@ -300,13 +317,13 @@ impl Session {
         let before = self.gmail.calls;
         reset_peak();
         let base = live_bytes();
-        let cursor = self.reader.history_cursor(ACCOUNT).map_err(err)?;
+        let cursor = self.reader.history_cursor(self.account).map_err(err)?;
         let cursor = if let Some(cursor) = cursor {
             cursor
         } else {
             let t = Instant::now();
             let (cursor, units) =
-                sync::bootstrap(ACCOUNT, threads, &mut |r| self.gmail.fetch(r), &mut emit).map_err(err)?;
+                sync::bootstrap(self.account, threads, &mut |r| self.gmail.fetch(r), &mut emit).map_err(err)?;
             println!("bootstrap: {units} units, {:.2} s", t.elapsed().as_secs_f64());
             cursor
         };
@@ -330,7 +347,7 @@ impl Session {
             }
             Ok(())
         };
-        match sync::incremental(ACCOUNT, cursor, &mut |r| self.gmail.fetch(r), &mut apply_history) {
+        match sync::incremental(self.account, cursor, &mut |r| self.gmail.fetch(r), &mut apply_history) {
             Ok((new, units)) => println!(
                 "incremental: cursor advanced by {}, {units} units, {:.2} s",
                 new.0.saturating_sub(cursor.0),
@@ -353,12 +370,12 @@ impl Session {
 
     fn resync(&mut self) -> Result<(), String> {
         let store = &self.store;
-        let local = self.reader.server_labels(ACCOUNT).map_err(err)?;
+        let local = self.reader.server_labels(self.account).map_err(err)?;
         let cached = local.len();
         let t = Instant::now();
-        let (_, units) =
-            sync::resync(ACCOUNT, local, &mut |r| self.gmail.fetch(r), &mut |b| store.apply_sync(b)).map_err(err)?;
-        let after = self.reader.server_labels(ACCOUNT).map_err(err)?.len();
+        let (_, units) = sync::resync(self.account, local, &mut |r| self.gmail.fetch(r), &mut |b| store.apply_sync(b))
+            .map_err(err)?;
+        let after = self.reader.server_labels(self.account).map_err(err)?.len();
         println!(
             "resync: {cached} cached messages checked, {after} after, {units} units, {:.2} s",
             t.elapsed().as_secs_f64()
@@ -367,7 +384,7 @@ impl Session {
     }
 
     fn backfill(&mut self, steps: usize) -> Result<(), String> {
-        let key = format!("backfill/{}", ACCOUNT.0);
+        let key = format!("backfill/{}", self.account.0);
         let mut state = Backfill::decode(&self.reader.setting(&key).map_err(err)?.unwrap_or_default());
         self.gmail.priority = Priority::Backfill;
         for _ in 0..steps {
@@ -377,18 +394,18 @@ impl Session {
             let t = Instant::now();
             let store = &self.store;
             let reader = &self.reader;
-            let known = |id: &str| reader.thread_key(ACCOUNT, id).ok().flatten().is_some();
+            let known = |id: &str| reader.thread_key(self.account, id).ok().flatten().is_some();
             let (next, units) =
-                sync::backfill_step(ACCOUNT, &state, 50, known, &mut |r| self.gmail.fetch(r), &mut |b| {
+                sync::backfill_step(self.account, &state, 50, known, &mut |r| self.gmail.fetch(r), &mut |b| {
                     store.apply_sync(b)
                 })
                 .map_err(err)?;
             if matches!(state, Backfill::Inbox { .. }) && matches!(next, Backfill::Recent { .. }) {
-                self.store.mark_complete(ACCOUNT).map_err(err)?;
+                self.store.mark_complete(self.account).map_err(err)?;
                 println!("backfill: Inbox complete; counts are exact");
             }
             self.store.set_setting(&key, &next.encode()).map_err(err)?;
-            let cached = self.reader.server_labels(ACCOUNT).map_err(err)?.len();
+            let cached = self.reader.server_labels(self.account).map_err(err)?.len();
             println!(
                 "backfill step: {units} units, {:.2} s, {cached} messages cached, next stage {}",
                 t.elapsed().as_secs_f64(),
@@ -400,7 +417,7 @@ impl Session {
     }
 
     fn bodies(&mut self, n: usize, label: &str) -> Result<(), String> {
-        let ids = self.reader.missing_bodies(ACCOUNT, label, n).map_err(err)?;
+        let ids = self.reader.missing_bodies(self.account, label, n).map_err(err)?;
         let t = Instant::now();
         let mut units = 0;
         let mut rows = Vec::new();
@@ -414,11 +431,11 @@ impl Session {
         let zipped: usize = rows.iter().map(|r| r.html_z.as_ref().map_or(0, Vec::len) + r.text_z.len()).sum();
         let attachments: usize = rows.iter().map(|r| r.attachments.len()).sum();
         let t = Instant::now();
-        self.store.store_bodies(ACCOUNT, rows, now_ms()).map_err(err)?;
+        self.store.store_bodies(self.account, rows, now_ms()).map_err(err)?;
         let store_ms = t.elapsed().as_secs_f64() * 1e3;
         let mut read_back = 0;
         for id in &ids {
-            if let Some((h, text)) = self.reader.body(ACCOUNT, id).map_err(err)? {
+            if let Some((h, text)) = self.reader.body(self.account, id).map_err(err)? {
                 read_back += usize::from(!text.is_empty() || h.is_some());
             }
         }
@@ -433,7 +450,7 @@ impl Session {
 
     fn search(&mut self, query: &str) -> Result<(), String> {
         let t = Instant::now();
-        let local = self.reader.search(&[ACCOUNT], query, 50).map_err(err)?;
+        let local = self.reader.search(&[self.account], query, 50).map_err(err)?;
         let local_ms = t.elapsed().as_secs_f64() * 1e3;
         match &local {
             Some(rows) => println!("local: {} threads in {local_ms:.2} ms", rows.len()),
@@ -441,12 +458,14 @@ impl Session {
         }
         let store = &self.store;
         let reader = &self.reader;
-        let known = |id: &str| reader.has_message(ACCOUNT, id).unwrap_or(false);
+        let known = |id: &str| reader.has_message(self.account, id).unwrap_or(false);
         let t = Instant::now();
         let (ids, units) =
-            sync::server_search(ACCOUNT, query, 20, known, &mut |r| self.gmail.fetch(r), &mut |b| store.apply_sync(b))
-                .map_err(err)?;
-        let server = self.reader.rows_for_messages(ACCOUNT, &ids).map_err(err)?;
+            sync::server_search(self.account, query, 20, known, &mut |r| self.gmail.fetch(r), &mut |b| {
+                store.apply_sync(b)
+            })
+            .map_err(err)?;
+        let server = self.reader.rows_for_messages(self.account, &ids).map_err(err)?;
         let mut merged: Vec<ThreadKey> = local.unwrap_or_default().iter().map(|r| r.thread).collect();
         let added = server.iter().filter(|r| !merged.contains(&r.thread)).count();
         merged.extend(server.iter().map(|r| r.thread));
@@ -462,7 +481,7 @@ impl Session {
 
     /// Sends every due op once and records the outcome.
     fn flush_ops(&mut self) -> Result<usize, String> {
-        let due = self.store.take_due(ACCOUNT, now_ms()).map_err(err)?;
+        let due = self.store.take_due(self.account, now_ms()).map_err(err)?;
         for op in &due {
             let outcome = sync::dispatch(op, op.attempts, now_ms(), &mut |r| self.gmail.fetch(r));
             self.store.complete(op.op_id, outcome, now_ms()).map_err(err)?;
@@ -473,43 +492,44 @@ impl Session {
 
     /// Whether the newest Inbox thread is starred, from the visible labels.
     fn starred(&self, thread: ThreadKey) -> Result<bool, String> {
-        let rows = self.reader.search(&[ACCOUNT], "is:starred in:inbox", 500).map_err(err)?.unwrap_or_default();
+        let rows = self.reader.search(&[self.account], "is:starred in:inbox", 500).map_err(err)?.unwrap_or_default();
         Ok(rows.iter().any(|r| r.thread == thread))
     }
 
     /// Stars and unstars the newest Inbox thread through the journal, covering a sent op,
     /// undo of a queued op, undo of a sent op, and the history echo. Ends as it started.
     fn star_test(&mut self) -> Result<(), String> {
-        let row = self.reader.page(ACCOUNT, INBOX, None, 1).map_err(err)?.into_iter().next().ok_or("Inbox is empty")?;
+        let row =
+            self.reader.page(self.account, INBOX, None, 1).map_err(err)?.into_iter().next().ok_or("Inbox is empty")?;
         let t = row.thread;
         let was = self.starred(t)?;
         let (on, off) = if was { (Intent::Unstar, Intent::Star) } else { (Intent::Star, Intent::Unstar) };
         let wait = || std::thread::sleep(Duration::from_millis(300));
         println!("newest Inbox thread starred: {was}");
 
-        let op = self.store.intent(ACCOUNT, t, on.clone(), now_ms()).map_err(err)?.ok_or("no op")?;
+        let op = self.store.intent(self.account, t, on.clone(), now_ms()).map_err(err)?.ok_or("no op")?;
         println!("1. {on:?} journaled as op {}; visible now: {}", op.0, self.starred(t)?);
         wait();
         self.flush_ops()?;
         self.sync(50, |_, _| {})?;
         println!("   after the history echo: {}", self.starred(t)?);
 
-        let op = self.store.intent(ACCOUNT, t, off.clone(), now_ms()).map_err(err)?.ok_or("no op")?;
+        let op = self.store.intent(self.account, t, off.clone(), now_ms()).map_err(err)?.ok_or("no op")?;
         let inverse = self.store.undo(op).map_err(err)?;
         println!("2. {off:?} undone while queued: inverse op {inverse:?}, pending {}", self.pending()?);
 
-        let op = self.store.intent(ACCOUNT, t, on.clone(), now_ms()).map_err(err)?;
+        let op = self.store.intent(self.account, t, on.clone(), now_ms()).map_err(err)?;
         let _ = op; // Already in that state on Gmail: a no-op modify.
         wait();
         self.flush_ops()?;
-        let op = self.store.intent(ACCOUNT, t, off.clone(), now_ms()).map_err(err)?.ok_or("no op")?;
+        let op = self.store.intent(self.account, t, off.clone(), now_ms()).map_err(err)?.ok_or("no op")?;
         wait();
         self.flush_ops()?;
         let inverse = self.store.undo(op).map_err(err)?.ok_or("expected an inverse op")?;
         println!("3. {off:?} sent, then undone: inverse op {} queued", inverse.0);
         wait();
         self.flush_ops()?;
-        let op = self.store.intent(ACCOUNT, t, off.clone(), now_ms()).map_err(err)?;
+        let op = self.store.intent(self.account, t, off.clone(), now_ms()).map_err(err)?;
         let _ = op;
         wait();
         self.flush_ops()?;
@@ -520,15 +540,15 @@ impl Session {
     }
 
     fn pending(&self) -> Result<i64, String> {
-        self.reader.pending_ops(ACCOUNT).map_err(err)
+        self.reader.pending_ops(self.account).map_err(err)
     }
 
     fn report(&self) -> Result<(), String> {
         let changes = self.events.as_ref().map_or(0, |events| events.try_iter().count());
-        let inbox = self.reader.count(ACCOUNT, View::Inbox).map_err(err)?;
-        let primary = self.reader.count(ACCOUNT, View::Primary).map_err(err)?;
+        let inbox = self.reader.count(self.account, View::Inbox).map_err(err)?;
+        let primary = self.reader.count(self.account, View::Primary).map_err(err)?;
         let t = Instant::now();
-        let page = self.reader.page(ACCOUNT, INBOX, None, 1_000).map_err(err)?;
+        let page = self.reader.page(self.account, INBOX, None, 1_000).map_err(err)?;
         println!(
             "cached Inbox: {} threads, {} unread (complete: {}); Primary: {} threads; first page {} rows in {:.2} ms; \
              {changes} count events",

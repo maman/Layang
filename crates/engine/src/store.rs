@@ -34,6 +34,10 @@ CREATE TABLE IF NOT EXISTS view_count(account_key INT, view TEXT, threads INT, u
   complete INT, PRIMARY KEY (account_key, view)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS account(added INTEGER PRIMARY KEY, account_key INT NOT NULL UNIQUE, display_name TEXT);
 INSERT OR IGNORE INTO account(account_key) SELECT DISTINCT account_key FROM view_count ORDER BY account_key;
+-- Reserve the legacy key and advance SQLite's durable allocation sequence past existing accounts.
+CREATE TABLE IF NOT EXISTS account_identity(account_key INTEGER PRIMARY KEY AUTOINCREMENT, sub TEXT UNIQUE);
+INSERT OR IGNORE INTO account_identity(account_key) VALUES (1);
+INSERT OR IGNORE INTO account_identity(account_key) SELECT account_key FROM account;
 CREATE TABLE IF NOT EXISTS pending_op(op_id INTEGER PRIMARY KEY AUTOINCREMENT, account_key INT, thread_key INT,
   payload TEXT, state INT, not_before INT, attempts INT);
 CREATE INDEX IF NOT EXISTS op_due ON pending_op(state, not_before) WHERE state < 2;
@@ -104,6 +108,8 @@ pub const COALESCE_MS: u32 = 250;
 #[derive(Debug)]
 pub enum StoreError {
     Sqlite(rusqlite::Error),
+    UnknownAccount(AccountKey),
+    AccountConflict,
     UnknownThread(ThreadKey),
     UnknownOp(OpId),
     /// A stored body didn't decompress.
@@ -116,6 +122,8 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StoreError::Sqlite(e) => write!(f, "sqlite: {e}"),
+            StoreError::UnknownAccount(a) => write!(f, "no account {}", a.0),
+            StoreError::AccountConflict => f.write_str("cannot bind account identity"),
             StoreError::UnknownThread(t) => write!(f, "no thread {}", t.0),
             StoreError::UnknownOp(op) => write!(f, "no pending op {}", op.0),
             StoreError::Corrupt(e) => write!(f, "stored body unreadable: {e}"),
@@ -138,6 +146,9 @@ type Reply<T> = mpsc::Sender<Result<T>>;
 /// Requests the store thread serves, in arrival order.
 enum StoreMsg {
     AddAccount { account: AccountKey, reply: Reply<()> },
+    RegisterAccount { sub: String, email: String, reply: Reply<AccountKey> },
+    BindAccount { account: AccountKey, sub: String, reply: Reply<()> },
+    RemoveAccount { account: AccountKey, reply: Reply<()> },
     RenameAccount { account: AccountKey, name: String, reply: Reply<()> },
     Sync { batch: SyncBatch, reply: Reply<()> },
     Intent { account: AccountKey, thread: ThreadKey, intent: Intent, now: i64, reply: Reply<Option<OpId>> },
@@ -218,6 +229,20 @@ impl Store {
 
     pub fn add_account(&self, account: AccountKey) -> Result<()> {
         self.call(|reply| StoreMsg::AddAccount { account, reply })
+    }
+
+    /// Reconnect by stable Google subject, even if the email address changed.
+    pub fn register_account(&self, sub: &str, email: &str) -> Result<AccountKey> {
+        self.call(|reply| StoreMsg::RegisterAccount { sub: sub.to_owned(), email: email.to_owned(), reply })
+    }
+
+    /// Associate the existing legacy cache with its verified subject, never a different one.
+    pub fn bind_account(&self, account: AccountKey, sub: &str) -> Result<()> {
+        self.call(|reply| StoreMsg::BindAccount { account, sub: sub.to_owned(), reply })
+    }
+
+    pub fn remove_account(&self, account: AccountKey) -> Result<()> {
+        self.call(|reply| StoreMsg::RemoveAccount { account, reply })
     }
 
     pub fn rename_account(&self, account: AccountKey, name: &str) -> Result<()> {
@@ -310,6 +335,9 @@ impl Writer {
         // A dropped reply receiver only means the caller stopped waiting.
         match msg {
             StoreMsg::AddAccount { account, reply } => drop(reply.send(self.add_account(account))),
+            StoreMsg::RegisterAccount { sub, email, reply } => drop(reply.send(self.register_account(&sub, &email))),
+            StoreMsg::BindAccount { account, sub, reply } => drop(reply.send(self.bind_account(account, &sub))),
+            StoreMsg::RemoveAccount { account, reply } => drop(reply.send(self.remove_account(account))),
             StoreMsg::RenameAccount { account, name, reply } => {
                 let result = self.conn.execute(
                     "UPDATE account SET display_name=NULLIF(?1, '') WHERE account_key=?2",
@@ -375,12 +403,89 @@ impl Writer {
 
     fn add_account(&mut self, account: AccountKey) -> Result<()> {
         let tx = self.conn.transaction()?;
+        tx.execute("INSERT OR IGNORE INTO account_identity(account_key) VALUES (?1)", [account.0])?;
+        Self::ensure_account(&tx, account)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn ensure_account(tx: &Transaction<'_>, account: AccountKey) -> Result<()> {
         tx.execute("INSERT OR IGNORE INTO account(account_key) VALUES (?1)", [account.0])?;
         for view in View::ALL {
             tx.execute(
                 "INSERT OR IGNORE INTO view_count VALUES (?1, ?2, 0, 0, 0)",
                 params![account.0, view.label_id()],
             )?;
+        }
+        Ok(())
+    }
+
+    fn register_account(&mut self, sub: &str, email: &str) -> Result<AccountKey> {
+        if sub.trim().is_empty() {
+            return Err(StoreError::AccountConflict);
+        }
+        let tx = self.conn.transaction()?;
+        let account = AccountKey(tx.query_row(
+            "INSERT INTO account_identity(sub) VALUES (?1) ON CONFLICT(sub) DO UPDATE SET sub=excluded.sub
+             RETURNING account_key",
+            [sub],
+            |r| r.get(0),
+        )?);
+        Self::ensure_account(&tx, account)?;
+        let key = if account.0 == 1 { "email".to_owned() } else { format!("{}:email", account.0) };
+        tx.execute("INSERT OR REPLACE INTO setting VALUES (?1, ?2)", params![key, email])?;
+        tx.commit()?;
+        Ok(account)
+    }
+
+    fn bind_account(&self, account: AccountKey, sub: &str) -> Result<()> {
+        if account.0 != 1
+            || sub.trim().is_empty()
+            || self.conn.execute(
+                "UPDATE OR IGNORE account_identity SET sub=?1 WHERE account_key=1 AND (sub IS NULL OR sub=?1)
+             AND EXISTS (SELECT 1 FROM account WHERE account_key=1)",
+                [sub],
+            )? == 0
+        {
+            return Err(StoreError::AccountConflict);
+        }
+        Ok(())
+    }
+
+    fn remove_account(&mut self, account: AccountKey) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for table in ["body", "attachment", "fts"] {
+            let key = if table == "fts" { "rowid" } else { "msg_key" };
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE {key} IN (SELECT msg_key FROM message WHERE account_key=?1)"),
+                [account.0],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM wake WHERE thread_key IN (SELECT thread_key FROM thread WHERE account_key=?1)",
+            [account.0],
+        )?;
+        // expire_transfer deletes the checkpoint, including when the other endpoint owns the pending write.
+        tx.execute(
+            "DELETE FROM pending_op WHERE account_key=?1 OR op_id IN (SELECT op_id FROM draft_transfer WHERE src=?1 OR dst=?1)",
+            [account.0],
+        )?;
+        tx.execute(
+            "DELETE FROM setting WHERE key GLOB ?1 || ':*' OR key='backfill/' || ?1
+             OR (?1=1 AND key IN ('email','labels','sendAs','push/registration','unifiedpush/instance'))",
+            [account.0],
+        )?;
+        for table in [
+            "snooze",
+            "thread_label",
+            "message",
+            "thread",
+            "history_cursor",
+            "view_count",
+            "account_identity",
+            "account",
+        ] {
+            tx.execute(&format!("DELETE FROM {table} WHERE account_key=?1"), [account.0])?;
         }
         tx.commit()?;
         Ok(())
@@ -389,6 +494,10 @@ impl Writer {
     fn apply_sync(&mut self, batch: &SyncBatch) -> Result<()> {
         let account = batch.account;
         self.write(|tx, touched| {
+            // A network response started before removal must not repopulate the cache.
+            if !tx.prepare_cached("SELECT 1 FROM account WHERE account_key=?1")?.exists([account.0])? {
+                return Err(StoreError::UnknownAccount(account));
+            }
             for change in &batch.changes {
                 match change {
                     HistoryChange::Added(meta) => {
@@ -953,6 +1062,15 @@ impl Reader {
         let mut stmt = self.conn.prepare_cached("SELECT account_key, display_name FROM account ORDER BY added")?;
         let rows = stmt.query_map([], |r| Ok((AccountKey(r.get(0)?), r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn account_sub(&self, account: AccountKey) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT sub FROM account_identity WHERE account_key=?1 AND sub IS NOT NULL", [account.0], |r| {
+                r.get(0)
+            })
+            .optional()?)
     }
 
     pub fn thread_account(&self, thread: ThreadKey) -> Result<AccountKey> {

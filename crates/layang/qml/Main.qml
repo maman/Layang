@@ -42,7 +42,10 @@ Kirigami.ApplicationWindow {
     readonly property int defaultSender: Math.max(0, senders.findIndex(s => s.id === preferences.sender))
     property string folderId: "INBOX"
     readonly property var folders: currentAccount?.labels ?? []
-    property string syncStatus: ""
+    property bool firstRun: false
+    property int authAccount: 0
+    property var states: ({})
+    readonly property string syncStatus: firstRun ? "firstRun" : states[currentAccount?.key] ?? ""
     property string query: ""
     property bool searching: false
     property bool changing: false
@@ -100,7 +103,8 @@ Kirigami.ApplicationWindow {
         mailbox.search(text, remote)
     }
     function activateSearch() {
-        if (!wideScreen) deselect()
+        if (sidebar.modal) sidebar.close()
+        if (!wideScreen || threads.multi) deselect()
         searching = true
         search.forceActiveFocus()
         search.selectAll()
@@ -114,6 +118,7 @@ Kirigami.ApplicationWindow {
         if (sidebar.modal) sidebar.close()
         switch (name) {
         case "search": activateSearch(); break
+        case "palette": paletteDialog.open(); break
         case "compose": {
             const from = scope ? senders.find(s => s.account === scope) : senders[defaultSender]
             if (!from) {
@@ -139,10 +144,12 @@ Kirigami.ApplicationWindow {
             about.item.raise()
             about.item.requestActivate()
             break
-        case "reauth": onboarding.open("reauth", {email: accounts[0]?.email, name: accounts[0]?.displayName}); break
+        case "reauth": case "addAccount": case "removeAccount":
+            authAccount = data.key ?? 0
+            onboarding.open(name, {email: data.email, name: data.displayName})
+            break
         case "refresh": mailbox.refresh(); break
-        case "labels": mailbox.selection_labels(JSON.stringify(targets)); break
-        case "move": dialogs.open(name, {threads: targets, source: folderTitle}); break
+        case "labels": case "move": mailbox.selection_labels(JSON.stringify(targets), name === "move"); break
         case "snooze": dialogs.open(name, {threads: targets}); break
         case "unsubscribe": dialogs.open(name, {sender: reader.latestMessage()?.from, email: account}); break
         case "archive": case "delete": case "read": case "unread": case "star": case "unstar": case "spam": case "notSpam":
@@ -159,7 +166,8 @@ Kirigami.ApplicationWindow {
     Timer { id: undoTimer; interval: 8000; onTriggered: window.undoId = -1 }
     MailDialogs {
         id: dialogs
-        folders: window.folders
+        property int owner: 0
+        folders: window.accounts.find(a => a.key === owner)?.labels ?? []
         onAction: (name, data) => {
             switch (name) {
             case "labels":
@@ -203,6 +211,11 @@ Kirigami.ApplicationWindow {
             undoSendSeconds: preferences.undoSendSeconds
             onAction: (name, data) => {
                 if (name === "renameAccount") mailbox.rename_account(data.account, data.name)
+                else if (name === "addAccount" || name === "removeAccount") {
+                    settings.item.hide()
+                    window.requestActivate()
+                    window.command(name, data)
+                }
                 else if (name === "setSetting" && data.key === "sender") preferences.sender = data.value
                 else if (name === "setSetting" && data.key === "undoSendSeconds") preferences.undoSendSeconds = data.value
                 else showPassiveNotification(qsTr("This action is not available yet."))
@@ -232,7 +245,8 @@ Kirigami.ApplicationWindow {
         account: window.account
         onAction: (name, data) => {
             switch (name) {
-            case "continueInBrowser": case "signInAgain": case "retryAuth": mailbox.signin(); break
+            case "continueInBrowser": case "signInAgain": case "retryAuth": mailbox.signin(window.authAccount); break
+            case "removeAccount": mailbox.remove_account(window.authAccount); break
             case "cancelAuth": mailbox.cancel_auth(); break
             case "menu": sidebar.openMenu(onboarding); break
             }
@@ -271,6 +285,11 @@ Kirigami.ApplicationWindow {
                 break
             case "selectionLabels": {
                 if (e.threads.length !== window.targets.length || e.threads.some((id, i) => id !== window.targets[i])) break
+                dialogs.owner = e.account
+                if (e.moving) {
+                    dialogs.open("move", {threads: e.threads, source: window.folderTitle})
+                    break
+                }
                 const labels = {}
                 for (const id in e.counts) labels[id] = e.counts[id] === e.threads.length ? "all" : "some"
                 dialogs.open("labels", {threads: e.threads, labels})
@@ -292,15 +311,25 @@ Kirigami.ApplicationWindow {
                 if (window.viewId === e.label) Qt.callLater(empty.celebrate)
                 break
             case "undone": window.showPassiveNotification(qsTr("Change undone")); break
+            case "removed":
+                if (preferences.sender.startsWith(e.account + ":")) preferences.sender = ""
+                window.authAccount = 0
+                window.undoId = -1
+                undoTimer.stop()
+                window.navigate("INBOX", 0)
+                break
             case "status":
-                window.syncStatus = e.state
+                window.states = Object.assign({}, window.states, {[e.account]: e.state})
                 if (e.state === "firstRun") {
+                    window.firstRun = true
+                    window.authAccount = 0
                     sidebar.drawerOpen = false
                     onboarding.open("firstRun")
                 }
-                if (e.state !== "downloading") progress.total = 0
+                if (e.state !== "downloading" && progress.owner === e.account) progress.total = 0
                 break
             case "progress":
+                progress.owner = e.account
                 progress.total = e.total
                 progress.done = e.done
                 break
@@ -311,11 +340,12 @@ Kirigami.ApplicationWindow {
             case "authResult":
                 if (e.state === "ready") {
                     onboarding.open("mail")
-                    if (window.syncStatus === "firstRun") {
+                    if (window.firstRun) {
+                        window.firstRun = false
                         sidebar.drawerOpen = !sidebar.modal
-                        window.navigate("INBOX")
+                        window.navigate("INBOX", 0)
                     }
-                    window.syncStatus = "downloading"
+                    window.authAccount = 0
                 } else if (e.state === "denied") {
                     onboarding.open("denied")
                 } else if (e.state !== "cancelled") {
@@ -340,7 +370,6 @@ Kirigami.ApplicationWindow {
         onTriggered: window.command("compose")
     }
     Shortcut { sequence: "Ctrl+Q"; onActivated: Qt.quit() }
-    Shortcut { sequence: "Ctrl+F"; onActivated: window.activateSearch() }
     Shortcut { sequence: "F5"; onActivated: mailbox.refresh() }
     Shortcut { sequence: "J"; enabled: !search.activeFocus; onActivated: threads.moveBy(1) }
     Shortcut { sequence: "K"; enabled: !search.activeFocus; onActivated: threads.moveBy(-1) }
@@ -481,8 +510,8 @@ Kirigami.ApplicationWindow {
                     anchors.verticalCenter: parent.verticalCenter
                     anchors.right: parent.right
                     anchors.rightMargin: 8
-                    text: "Ctrl+F"
-                    visible: !search.text && !search.activeFocus
+                    text: findShortcut
+                    visible: !search.text
                     color: window.secondary
                     font.pixelSize: 12
                 }
@@ -490,15 +519,24 @@ Kirigami.ApplicationWindow {
             Kirigami.Separator { Layout.fillWidth: true; visible: search.visible }
             OnboardingProgress {
                 id: progress
+                property int owner: 0
                 Layout.fillWidth: true
-                visible: total > 0
+                visible: total > 0 && (!window.scope || window.scope === owner)
             }
-            SyncBanner {
-                Layout.fillWidth: true
-                account: window.accounts[0]?.displayName ?? ""
-                problem: window.syncStatus
-                onRetry: mailbox.refresh()
-                onSignIn: window.command("reauth")
+            Repeater {
+                model: window.accounts.filter((a, index, all) => {
+                    if (window.scope) return a.key === window.scope
+                    const state = window.states[a.key]
+                    return state === "auth" || all.findIndex(other => window.states[other.key] === state) === index
+                })
+                SyncBanner {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    account: modelData.displayName
+                    problem: window.states[modelData.key] ?? ""
+                    onRetry: mailbox.refresh()
+                    onSignIn: window.command("reauth", modelData)
+                }
             }
             Item {
                 Layout.fillWidth: true
@@ -627,6 +665,28 @@ Kirigami.ApplicationWindow {
                         QQC.Button { text: qsTr("Mark as Read"); icon.name: "mail-mark-read"; onClicked: window.change("read") }
                     }
                 }
+            }
+        }
+    }
+    Kirigami.SearchDialog {
+        id: paletteDialog
+        searchFieldPlaceholderText: qsTr("Search actions")
+        model: [
+            { title: qsTr("Find"), key: findShortcut, command: "search" },
+            { title: qsTr("Compose"), key: "Ctrl+N", command: "compose" },
+            { title: qsTr("Refresh"), key: "F5", command: "refresh" },
+            { title: qsTr("Manage Accounts…"), key: "", command: "accounts" },
+            { title: qsTr("Configure Layang…"), key: "Ctrl+Shift+,", command: "settings" }
+        ].filter(a => a.title.toLowerCase().includes(text.toLowerCase()))
+        onAccepted: currentItem?.clicked()
+        delegate: QQC.ItemDelegate {
+            required property var modelData
+            width: ListView.view.width
+            text: modelData.title
+            QQC.Label { anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter; text: parent.modelData.key; color: window.secondary }
+            onClicked: {
+                paletteDialog.close()
+                Qt.callLater(window.command, modelData.command)
             }
         }
     }

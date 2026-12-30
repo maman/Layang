@@ -60,6 +60,7 @@ impl fmt::Display for ApiError {
 pub enum SyncError {
     /// `history.list` answered 404: the cursor is too old and the account needs a resync.
     CursorExpired,
+    UnverifiedForwardingAddress,
     Api(ApiError),
     Decode(String),
     Store(StoreError),
@@ -69,6 +70,7 @@ impl fmt::Display for SyncError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SyncError::CursorExpired => f.write_str("history cursor expired"),
+            SyncError::UnverifiedForwardingAddress => f.write_str("verify this forwarding address in Gmail first"),
             SyncError::Api(e) => write!(f, "gmail: {e}"),
             SyncError::Decode(e) => write!(f, "unexpected response: {e}"),
             SyncError::Store(e) => write!(f, "store: {e}"),
@@ -104,6 +106,11 @@ pub enum Request {
     },
     LabelsList,
     SendAsList,
+    ForwardingAddresses,
+    CreateForwardingFilter {
+        query: String,
+        address: String,
+    },
     ThreadsList {
         filter: Filter,
         max: u32,
@@ -152,9 +159,9 @@ impl Request {
     #[must_use]
     pub fn cost(&self) -> u32 {
         match self {
-            Request::Profile | Request::LabelsList | Request::SendAsList => 1,
+            Request::Profile | Request::LabelsList | Request::SendAsList | Request::ForwardingAddresses => 1,
             Request::HistoryList { .. } => 2,
-            Request::MessagesList { .. } => 5,
+            Request::MessagesList { .. } | Request::CreateForwardingFilter { .. } => 5,
             Request::ThreadsList { .. } | Request::ThreadModify { .. } => 10,
             Request::MessageGet { .. } | Request::AttachmentGet { .. } => 20,
             Request::ThreadGet { .. } => 40,
@@ -170,6 +177,10 @@ impl Request {
             Request::Profile => "profile?fields=historyId,emailAddress".to_owned(),
             Request::Watch { .. } => "watch?fields=expiration".to_owned(),
             Request::LabelsList => "labels?fields=labels(id,name,type,labelListVisibility)".to_owned(),
+            Request::ForwardingAddresses => {
+                "settings/forwardingAddresses?fields=forwardingAddresses(forwardingEmail,verificationStatus)".to_owned()
+            }
+            Request::CreateForwardingFilter { .. } => "settings/filters?fields=id".to_owned(),
             Request::SendAsList => {
                 "settings/sendAs?fields=sendAs(sendAsEmail,displayName,isPrimary,verificationStatus)".to_owned()
             }
@@ -200,6 +211,12 @@ impl Request {
     #[must_use]
     pub fn body(&self) -> Option<String> {
         match self {
+            Request::CreateForwardingFilter { query, address } => Some(
+                serde_json::json!({
+                    "criteria": {"query": query}, "action": {"forward": address}
+                })
+                .to_string(),
+            ),
             Request::Watch { topic } => Some(
                 serde_json::json!({
                     "topicName": topic, "labelIds": ["INBOX"], "labelFilterBehavior": "include"
@@ -282,6 +299,47 @@ struct Header {
 
 fn decode<'a, T: Deserialize<'a>>(body: &'a str) -> Result<T, SyncError> {
     serde_json::from_str(body).map_err(|e| SyncError::Decode(e.to_string()))
+}
+
+pub fn forwarding_addresses(
+    fetch: &mut impl FnMut(&Request) -> Result<String, ApiError>,
+) -> Result<Vec<String>, SyncError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Address {
+        forwarding_email: String,
+        verification_status: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Addresses {
+        #[serde(default, rename = "forwardingAddresses")]
+        addresses: Vec<Address>,
+    }
+    let response: Addresses = decode(&fetch(&Request::ForwardingAddresses).map_err(SyncError::Api)?)?;
+    Ok(response
+        .addresses
+        .into_iter()
+        .filter(|a| a.verification_status.as_deref() == Some("accepted"))
+        .map(|a| a.forwarding_email)
+        .collect())
+}
+
+/// Recheck the destination at save time in case it was removed while the editor was open.
+pub fn create_forwarding_filter(
+    query: &str,
+    address: &str,
+    fetch: &mut impl FnMut(&Request) -> Result<String, ApiError>,
+) -> Result<String, SyncError> {
+    #[derive(Deserialize)]
+    struct Created {
+        id: String,
+    }
+    if !forwarding_addresses(fetch)?.iter().any(|a| a == address) {
+        return Err(SyncError::UnverifiedForwardingAddress);
+    }
+    let request = Request::CreateForwardingFilter { query: query.to_owned(), address: address.to_owned() };
+    let created: Created = decode(&fetch(&request).map_err(SyncError::Api)?)?;
+    Ok(created.id)
 }
 
 fn parse_history_id(s: &str) -> Result<HistoryId, SyncError> {

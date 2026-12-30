@@ -15,6 +15,34 @@ use serde_json::{Value, json};
 const A: AccountKey = AccountKey(1);
 
 #[test]
+fn forwarding_requires_an_accepted_destination_before_posting() {
+    let mut created = Vec::new();
+    let mut gmail = |request: &Request| match request {
+        Request::ForwardingAddresses => Ok(json!({"forwardingAddresses":[
+            {"forwardingEmail":"pending@example.invalid","verificationStatus":"pending"},
+            {"forwardingEmail":"ready@example.invalid","verificationStatus":"accepted"}
+        ]})
+        .to_string()),
+        Request::CreateForwardingFilter { .. } => {
+            assert_eq!(request.path(), "settings/filters?fields=id");
+            created.push(serde_json::from_str::<Value>(&request.body().unwrap()).unwrap());
+            Ok(json!({"id":"f1"}).to_string())
+        }
+        _ => Err(ApiError::Permanent(400)),
+    };
+    let query = "subject:invoices";
+    assert_eq!(engine::sync::create_forwarding_filter(query, "ready@example.invalid", &mut gmail).unwrap(), "f1");
+    assert!(matches!(
+        engine::sync::create_forwarding_filter(query, "pending@example.invalid", &mut gmail),
+        Err(SyncError::UnverifiedForwardingAddress)
+    ));
+    assert_eq!(
+        created,
+        [json!({"criteria":{"query":"subject:invoices"},"action":{"forward":"ready@example.invalid"}})]
+    );
+}
+
+#[test]
 fn draft_transfer_checkpoints_the_copy_before_delete_and_undo_restores_original_mime() {
     let mut db = Db::new("draft-transfer");
     let b = AccountKey(2);
@@ -266,6 +294,8 @@ impl MockGmail {
                 if found { Ok(json!({ "id": id }).to_string()) } else { Err(ApiError::NotFound) }
             }
             Request::SendAsList
+            | Request::ForwardingAddresses
+            | Request::CreateForwardingFilter { .. }
             | Request::MessageFull { .. }
             | Request::AttachmentGet { .. }
             | Request::Watch { .. } => Err(ApiError::Permanent(400)),
@@ -636,6 +666,79 @@ fn gmail_with(messages: &[(&str, &str, i64, &[&str])], history_id: u64) -> MockG
         calls: Vec::new(),
         fail_on_call: None,
     }
+}
+
+#[test]
+fn gmail_accounts_sync_and_archive_independently_and_removal_purges_the_cache() {
+    let mut db = Db::new("account-removal");
+    let s = db.store();
+    let r = &db.reader;
+    assert_eq!(r.account_sub(A).unwrap(), None);
+    s.bind_account(A, "personal").unwrap();
+    s.bind_account(A, "personal").unwrap();
+    assert!(s.bind_account(A, "someone-else").is_err());
+    assert_eq!(s.register_account("personal", "me@example.invalid").unwrap(), A);
+    let b = s.register_account("work", "old@example.invalid").unwrap();
+    assert_ne!(b, A);
+    assert_eq!(r.account_sub(b).unwrap().as_deref(), Some("work"));
+    let prefix = format!("{}:", b.0);
+    for (account, cursor) in [(A, 100), (b, 200)] {
+        // Both mailboxes deliberately use the same Gmail identifiers.
+        let mut gmail = gmail_with(&[("m", "t", 1000, &[INBOX, "UNREAD"])], cursor);
+        engine::sync::bootstrap(account, 50, &mut |req| gmail.handle(req), &mut |batch, _, _| s.apply_sync(batch))
+            .unwrap();
+        assert_eq!(r.history_cursor(account).unwrap(), Some(HistoryId(cursor)));
+        assert_eq!(r.count(account, View::Inbox).unwrap().threads, 1);
+    }
+    assert_eq!(s.register_account("work", "work@example.invalid").unwrap(), b);
+    assert_eq!(r.setting(&format!("{prefix}email")).unwrap().as_deref(), Some("work@example.invalid"));
+    let unified = || r.unified_page(&[A, b], INBOX, None, 10).unwrap();
+    assert_eq!(unified().len(), 2);
+    let t = r.thread_key(b, "t").unwrap().unwrap();
+    s.intent(b, t, Intent::Archive, 0).unwrap();
+    assert_eq!(r.count(b, View::Inbox).unwrap().threads, 0);
+    assert_eq!(r.count(A, View::Inbox).unwrap().threads, 1);
+    assert_eq!(unified().len(), 1);
+    assert_eq!(unified()[0].thread, db.thread("t"));
+
+    s.transfer_draft(DraftTransfer {
+        source: b,
+        destination: A,
+        source_id: "draft".into(),
+        original: vec![1],
+        replacement: vec![2],
+    })
+    .unwrap();
+    assert_eq!(r.pending_ops(A).unwrap(), 1);
+    let body = engine::body::into_row("m".into(), None, Some("confidential".into()), vec![]).unwrap();
+    s.store_bodies(b, vec![body], 0).unwrap();
+    s.set_setting(&format!("{prefix}labels"), "work").unwrap();
+    s.remove_account(b).unwrap();
+    assert_eq!(r.accounts().unwrap(), [(A, None)]);
+    assert_eq!(r.account_sub(b).unwrap(), None);
+    assert_eq!(r.history_cursor(b).unwrap(), None);
+    assert_eq!(r.pending_ops(A).unwrap() + r.pending_ops(b).unwrap(), 0);
+    assert!(!r.has_message(b, "m").unwrap());
+    assert!(r.has_message(A, "m").unwrap());
+    assert_eq!(r.setting("email").unwrap().as_deref(), Some("me@example.invalid"));
+    assert_eq!(r.setting(&format!("{prefix}email")).unwrap(), None);
+    assert_eq!(r.setting(&format!("{prefix}labels")).unwrap(), None);
+    assert!(s.apply_sync(SyncBatch { account: b, changes: vec![], cursor: Some(HistoryId(201)) }).is_err());
+    let path = db.dir.join("mail.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    for table in ["body", "draft_transfer", "pending_op"] {
+        assert_eq!(
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get::<_, i64>(0)).unwrap(),
+            0
+        );
+    }
+    assert_eq!(conn.query_row("SELECT count(*) FROM fts", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+    db.store = None;
+    let (store, _) = Store::open(&path, || {}).unwrap();
+    assert!(store.register_account("work", "work@example.invalid").unwrap().0 > b.0);
+    store.remove_account(A).unwrap();
+    assert_eq!(r.setting("email").unwrap(), None);
+    assert!(store.bind_account(A, "personal").is_err());
 }
 
 fn fetched(gmail: &MockGmail) -> Vec<String> {
