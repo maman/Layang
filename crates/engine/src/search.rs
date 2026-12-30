@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! Gmail queries over the local message cache. Unsupported syntax stays on the server.
 
 use rusqlite::types::Value;

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! Development harness for real Gmail.
 //!
 //! `gmail check`, `gmail signin`, then `gmail sync [THREADS]`, `gmail watch` (Linux), `gmail resync`,

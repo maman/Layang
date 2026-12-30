@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! A single iTIP request or cancellation per Gmail message. The calendar journal has its own IDs and
 //! lifecycle: these are neither thread mutations nor editable outgoing drafts.
 

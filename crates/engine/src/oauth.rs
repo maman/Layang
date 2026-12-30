@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! Google sign-in for an installed app: PKCE S256, a loopback redirect, and token refresh.
 //! Google's Desktop app clients also need their (public) client secret on every token call.
 

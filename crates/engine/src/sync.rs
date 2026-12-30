@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! History sync: replay `history.list` from the stored cursor into store batches,
 //! and the per-account state machine that decides what to run next.
 

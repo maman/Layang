@@ -1,5 +1,9 @@
 #![allow(clippy::unwrap_used, reason = "test helpers fail the test on any error")]
 
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! A `UnifiedPush` delivery only wakes history replay. Neither the distributor nor the relay
 //! supplies mail, notification text, or a cursor.
 use std::collections::HashMap;

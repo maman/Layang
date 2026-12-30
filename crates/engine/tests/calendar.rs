@@ -1,5 +1,9 @@
 #![allow(clippy::unwrap_used, reason = "test helpers fail the test on any error")]
 
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use engine::model::{AccountKey, BodyRow, HistoryChange, SyncBatch};
 use engine::store::calendar::{CalendarRequest, RSVP_DELAY_MS};

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! Refresh tokens in the platform's credential store. On Linux, oo7: inside a Flatpak it keeps
 //! an encrypted keyring file whose key comes from the Secret portal (`KWallet`'s `ksecretd` on
 //! Plasma), and outside a sandbox it talks to the Secret Service over D-Bus. On macOS the login

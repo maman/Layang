@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! Small, positive CSS grammar for mail. Never copy an arbitrary rule or function
 //! into a style element: in particular, no escapes, strings, `<`, or URL tokens.
 

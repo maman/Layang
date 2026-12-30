@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! A transfer owns one journal id. Each account dispatches only its own leg.
 use rusqlite::{OptionalExtension, Transaction, params};
 

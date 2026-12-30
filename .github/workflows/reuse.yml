@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 Achmad Mahardi
+# SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
+name: REUSE
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: pipx run --spec reuse==6.3.0 reuse lint

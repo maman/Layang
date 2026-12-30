@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! Linux desktop adapter. Keep D-Bus responsive while the account worker blocks on HTTPS or the vault.
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};

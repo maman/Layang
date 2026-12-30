@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! Prototype measurements: `probe heap`, `probe ammonia [FILE...]`, `probe store [MESSAGES]`.
 //! With no argument it runs all three. Run `probe search [MESSAGES]` separately.
 

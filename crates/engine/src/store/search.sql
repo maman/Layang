@@ -1,3 +1,7 @@
+-- SPDX-FileCopyrightText: 2026 Achmad Mahardi
+--
+-- SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 -- Migration from the contentless subject/people/body index. The external content
 -- view reads the existing compressed body, never a second plaintext copy.
 ALTER TABLE message ADD COLUMN bcc TEXT NOT NULL DEFAULT '';

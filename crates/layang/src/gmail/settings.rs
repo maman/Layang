@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! Gmail settings for the Settings window and mail dialogs: filters, forwarding
 //! addresses and signatures, read from the cache's per-account settings.
 #![allow(unsafe_code, reason = "cxx-qt generates the C++ ABI boundary")]

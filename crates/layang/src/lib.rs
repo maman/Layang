@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! The Layang desktop and command-line clients share one Gmail session implementation.
 
 pub mod engine_heap;

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! Domain shapes shared by the store, sync, and the UI bridge.
 
 use std::collections::BTreeSet;

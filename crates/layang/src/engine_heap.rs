@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! The engine heap: a `GlobalAlloc` over mimalloc v3 that sends allocations made while
 //! the current thread is tagged to a dedicated mimalloc heap and counts its live bytes,
 //! so the engine's 24 MB budget is measured exactly, apart from Qt.

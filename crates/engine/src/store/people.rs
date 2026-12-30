@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! People projections, independent of the Gmail-derived contact history.
 use super::{AccountKey, Reader, Reply, Result, Store, StoreError, StoreMsg, Writer};
 use crate::{

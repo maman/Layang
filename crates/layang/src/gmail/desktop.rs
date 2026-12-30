@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! Qt owns the view and one transient document. Cache requests never wait for Gmail.
 #![allow(unsafe_code, reason = "cxx-qt generates the C++ ABI boundary")]
 #![allow(missing_debug_implementations, reason = "generated signal types and private mail content")]

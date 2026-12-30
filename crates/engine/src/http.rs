@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! One pooled HTTP/2 client for every account, on a current-thread tokio runtime
 //! owned by the sync thread. Calls block that thread until the response is read.
 

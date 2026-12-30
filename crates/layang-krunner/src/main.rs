@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! The `KRunner` helper, as a stub that opens the cache read-only. Its D-Bus side is not built yet.
 
 use std::path::PathBuf;

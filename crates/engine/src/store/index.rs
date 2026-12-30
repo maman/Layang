@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! Search projections. Only the writer replaces a Gmail hit set; readers never wait for a request.
 use super::{AccountKey, Connection, Reader, Result, Store, StoreMsg, ThreadKey, ThreadRow, params};
 use crate::{model::MessageMeta, search};

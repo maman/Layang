@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Achmad Mahardi
+#
+# SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 name = "layang-relay"
 main = "worker.js"
 compatibility_date = "2026-04-01"

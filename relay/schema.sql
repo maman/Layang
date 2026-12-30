@@ -1,3 +1,7 @@
+-- SPDX-FileCopyrightText: 2026 Achmad Mahardi
+--
+-- SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 CREATE TABLE IF NOT EXISTS registrations (
     account TEXT NOT NULL,
     reg_id TEXT NOT NULL,

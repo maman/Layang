@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! Message bodies from `messages.get format=full`: walk the part tree Gmail already parsed,
 //! decode the charset, sanitize HTML with ammonia, and compress for storage.
 

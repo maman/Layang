@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! One journal entry per composer. A save in flight can acknowledge an older
 //! revision, but cannot replace more recent edits or cancel a queued send.
 use std::io::Read;

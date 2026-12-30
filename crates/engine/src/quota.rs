@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Achmad Mahardi
+//
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
 //! Per-account token bucket that keeps us under Gmail's 6,000 units a minute per user.
 
 /// Request classes, most urgent first.
