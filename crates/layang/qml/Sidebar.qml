@@ -4,6 +4,7 @@ import QtCore
 import QtQuick.Controls as QQC
 import QtQuick.Controls.impl as ControlsImpl
 import QtQuick.Layouts
+import QtQuick.Templates as T
 import org.kde.kirigami as Kirigami
 
 Kirigami.GlobalDrawer {
@@ -19,9 +20,12 @@ Kirigami.GlobalDrawer {
         category: "Sidebar"
         property list<string> expanded: ["INBOX"]
     }
-    function toggle(group) {
+    function toggle(group, keyboard) {
         const open = Array.from(prefs.expanded)
         prefs.expanded = open.includes(group) ? open.filter(k => k !== group) : open.concat(group)
+        // Rebuilding the rows replaces the focused delegate as well.
+        list.forceLayout()
+        list.itemAtIndex(rows.findIndex(row => row.group === group))?.disclosure.forceActiveFocus(keyboard ? Qt.TabFocusReason : Qt.MouseFocusReason)
     }
     readonly property var rows: {
         const result = []
@@ -62,7 +66,11 @@ Kirigami.GlobalDrawer {
     width: 252
     handleVisible: false
     handle.visible: false
-    padding: 0
+    // Older Kirigami drawers set each edge explicitly, overriding padding.
+    leftPadding: 0
+    topPadding: 0
+    rightPadding: 0
+    bottomPadding: 0
     contentItem: ColumnLayout {
         spacing: 0
         QQC.ToolBar {
@@ -122,6 +130,7 @@ Kirigami.GlobalDrawer {
             delegate: Column {
                 id: item
                 required property var modelData
+                property alias disclosure: arrow
                 width: list.width
                 RowLayout {
                     visible: !!item.modelData.heading
@@ -141,21 +150,36 @@ Kirigami.GlobalDrawer {
                     rightPadding: list.contentHeight > list.height ? 20 : 8
                     highlighted: drawer.scope === item.modelData.key && drawer.folderId === item.modelData.id
                     Accessible.name: item.modelData.name
-                    onClicked: item.modelData.id ? drawer.navigate(item.modelData.id, item.modelData.key) : drawer.toggle(item.modelData.group)
-                    QQC.ToolButton {
+                    onClicked: item.modelData.id ? drawer.navigate(item.modelData.id, item.modelData.key) : drawer.toggle(item.modelData.group, visualFocus)
+                    Keys.onLeftPressed: event => {
+                        event.accepted = arrow.visible
+                        if (arrow.visible && item.modelData.open) drawer.toggle(item.modelData.group, true)
+                    }
+                    Keys.onRightPressed: event => {
+                        event.accepted = arrow.visible
+                        if (arrow.visible && !item.modelData.open) drawer.toggle(item.modelData.group, true)
+                    }
+                    T.AbstractButton {
+                        id: arrow
                         visible: !!item.modelData.group
-                        width: 24; height: parent.height
-                        padding: 0
-                        icon.name: item.modelData.open ? "go-down" : "go-next"
-                        icon.width: 12; icon.height: 12
+                        hoverEnabled: true
+                        width: button.leftPadding
+                        height: button.height
+                        anchors.verticalCenter: button.verticalCenter
+                        ControlsImpl.IconImage {
+                            anchors.centerIn: parent
+                            width: 12; height: 12
+                            name: item.modelData.open ? "go-down" : "go-next"
+                            color: arrow.hovered || arrow.visualFocus ? Kirigami.Theme.highlightColor : drawer.palette.windowText
+                        }
                         Accessible.name: (item.modelData.open ? qsTr("Collapse %1") : qsTr("Expand %1")).arg(item.modelData.name)
-                        onClicked: drawer.toggle(item.modelData.group)
+                        onClicked: drawer.toggle(item.modelData.group, visualFocus)
                     }
                     background: Rectangle {
                         anchors.fill: parent
                         anchors.margins: 1
                         radius: 4
-                        color: Qt.alpha(button.palette.active.highlight, button.highlighted ? 0.22 : button.hovered ? 0.1 : 0)
+                        color: Qt.alpha(button.palette.active.highlight, button.highlighted ? 0.22 : button.hovered && !arrow.hovered ? 0.1 : 0)
                         border.color: button.highlighted || button.visualFocus ? button.palette.active.highlight : "transparent"
                     }
                     contentItem: RowLayout {
