@@ -79,7 +79,10 @@ QQC2.ScrollView {
                                 elide: Text.ElideMiddle
                             }
                         }
-                        QQC2.Button { text: qsTr("Remove Account…"); enabled: false }
+                        QQC2.Button {
+                            text: qsTr("Remove Account…")
+                            onClicked: page.action("removeAccount", section.account)
+                        }
                     }
                 }
             }
@@ -89,7 +92,7 @@ QQC2.ScrollView {
             FormCard.FormButtonDelegate {
                 icon.name: "list-add"
                 text: qsTr("Add Google Account…")
-                enabled: false
+                onClicked: page.action("addAccount", {})
             }
         }
     }

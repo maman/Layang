@@ -60,6 +60,7 @@ impl fmt::Display for ApiError {
 pub enum SyncError {
     /// `history.list` answered 404: the cursor is too old and the account needs a resync.
     CursorExpired,
+    UnverifiedForwardingAddress,
     Api(ApiError),
     Decode(String),
     Store(StoreError),
@@ -69,6 +70,7 @@ impl fmt::Display for SyncError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SyncError::CursorExpired => f.write_str("history cursor expired"),
+            SyncError::UnverifiedForwardingAddress => f.write_str("verify this forwarding address in Gmail first"),
             SyncError::Api(e) => write!(f, "gmail: {e}"),
             SyncError::Decode(e) => write!(f, "unexpected response: {e}"),
             SyncError::Store(e) => write!(f, "store: {e}"),
@@ -104,6 +106,11 @@ pub enum Request {
     },
     LabelsList,
     SendAsList,
+    ForwardingAddresses,
+    CreateForwardingFilter {
+        query: String,
+        address: String,
+    },
     ThreadsList {
         filter: Filter,
         max: u32,
@@ -112,7 +119,7 @@ pub enum Request {
     ThreadGet {
         id: String,
     },
-    /// Message ids only, 500 a page, spam and trash included.
+    /// Search pages are smaller than the id-only resync pages.
     MessagesList {
         filter: Option<Filter>,
         page_token: Option<String>,
@@ -140,8 +147,8 @@ pub enum Request {
 /// Base of every Gmail API path.
 pub const GMAIL_BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me/";
 
-const METADATA: &str = "format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=List-Id&metadataHeaders=Authentication-Results";
-const MESSAGE_FIELDS: &str = "id,threadId,labelIds,snippet,internalDate,payload/headers";
+const METADATA: &str = "format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Bcc&metadataHeaders=List-Id&metadataHeaders=Delivered-To&metadataHeaders=Message-ID&metadataHeaders=Authentication-Results";
+const MESSAGE_FIELDS: &str = "id,threadId,labelIds,snippet,internalDate,sizeEstimate,payload/headers";
 
 fn page(token: Option<&String>) -> String {
     token.map_or_else(String::new, |t| format!("&pageToken={}", crate::oauth::encode(t)))
@@ -152,9 +159,9 @@ impl Request {
     #[must_use]
     pub fn cost(&self) -> u32 {
         match self {
-            Request::Profile | Request::LabelsList | Request::SendAsList => 1,
+            Request::Profile | Request::LabelsList | Request::SendAsList | Request::ForwardingAddresses => 1,
             Request::HistoryList { .. } => 2,
-            Request::MessagesList { .. } => 5,
+            Request::MessagesList { .. } | Request::CreateForwardingFilter { .. } => 5,
             Request::ThreadsList { .. } | Request::ThreadModify { .. } => 10,
             Request::MessageGet { .. } | Request::AttachmentGet { .. } => 20,
             Request::ThreadGet { .. } => 40,
@@ -170,6 +177,10 @@ impl Request {
             Request::Profile => "profile?fields=historyId,emailAddress".to_owned(),
             Request::Watch { .. } => "watch?fields=expiration".to_owned(),
             Request::LabelsList => "labels?fields=labels(id,name,type,labelListVisibility)".to_owned(),
+            Request::ForwardingAddresses => {
+                "settings/forwardingAddresses?fields=forwardingAddresses(forwardingEmail,verificationStatus)".to_owned()
+            }
+            Request::CreateForwardingFilter { .. } => "settings/filters?fields=id".to_owned(),
             Request::SendAsList => {
                 "settings/sendAs?fields=sendAs(sendAsEmail,displayName,isPrimary,verificationStatus)".to_owned()
             }
@@ -180,7 +191,9 @@ impl Request {
             ),
             Request::ThreadGet { id } => format!("threads/{id}?{METADATA}&fields=messages({MESSAGE_FIELDS})"),
             Request::MessagesList { filter, page_token } => format!(
-                "messages?includeSpamTrash=true&maxResults=500&fields=messages(id),nextPageToken{}{}",
+                "messages?includeSpamTrash={}&maxResults={}&fields=messages(id),nextPageToken{}{}",
+                !matches!(filter, Some(Filter::Query(q)) if !crate::search::include_spam_trash(q)),
+                if matches!(filter, Some(Filter::Query(_))) { crate::store::SEARCH_PAGE } else { 500 },
                 filter.as_ref().map_or_else(String::new, |f| format!("&{}", f.param())),
                 page(page_token.as_ref())
             ),
@@ -200,6 +213,12 @@ impl Request {
     #[must_use]
     pub fn body(&self) -> Option<String> {
         match self {
+            Request::CreateForwardingFilter { query, address } => Some(
+                serde_json::json!({
+                    "criteria": {"query": query}, "action": {"forward": address}
+                })
+                .to_string(),
+            ),
             Request::Watch { topic } => Some(
                 serde_json::json!({
                     "topicName": topic, "labelIds": ["INBOX"], "labelFilterBehavior": "include"
@@ -265,6 +284,8 @@ struct GmailMessage {
     snippet: String,
     internal_date: String,
     #[serde(default)]
+    size_estimate: i64,
+    #[serde(default)]
     payload: Payload,
 }
 
@@ -282,6 +303,47 @@ struct Header {
 
 fn decode<'a, T: Deserialize<'a>>(body: &'a str) -> Result<T, SyncError> {
     serde_json::from_str(body).map_err(|e| SyncError::Decode(e.to_string()))
+}
+
+pub fn forwarding_addresses(
+    fetch: &mut impl FnMut(&Request) -> Result<String, ApiError>,
+) -> Result<Vec<String>, SyncError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Address {
+        forwarding_email: String,
+        verification_status: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Addresses {
+        #[serde(default, rename = "forwardingAddresses")]
+        addresses: Vec<Address>,
+    }
+    let response: Addresses = decode(&fetch(&Request::ForwardingAddresses).map_err(SyncError::Api)?)?;
+    Ok(response
+        .addresses
+        .into_iter()
+        .filter(|a| a.verification_status.as_deref() == Some("accepted"))
+        .map(|a| a.forwarding_email)
+        .collect())
+}
+
+/// Recheck the destination at save time in case it was removed while the editor was open.
+pub fn create_forwarding_filter(
+    query: &str,
+    address: &str,
+    fetch: &mut impl FnMut(&Request) -> Result<String, ApiError>,
+) -> Result<String, SyncError> {
+    #[derive(Deserialize)]
+    struct Created {
+        id: String,
+    }
+    if !forwarding_addresses(fetch)?.iter().any(|a| a == address) {
+        return Err(SyncError::UnverifiedForwardingAddress);
+    }
+    let request = Request::CreateForwardingFilter { query: query.to_owned(), address: address.to_owned() };
+    let created: Created = decode(&fetch(&request).map_err(SyncError::Api)?)?;
+    Ok(created.id)
 }
 
 fn parse_history_id(s: &str) -> Result<HistoryId, SyncError> {
@@ -364,6 +426,11 @@ fn meta(m: GmailMessage) -> Result<MessageMeta, SyncError> {
         from: header("From"),
         to: header("To"),
         cc: header("Cc"),
+        bcc: header("Bcc"),
+        list_id: header("List-Id"),
+        delivered_to: header("Delivered-To"),
+        rfc822_id: header("Message-ID"),
+        size_estimate: m.size_estimate,
         mailing_list: !header("List-Id").is_empty(),
         subject: header("Subject"),
         gm_id: m.id,
@@ -406,7 +473,7 @@ pub fn bootstrap(
         };
         let thread: GmailThread = decode(&body)?;
         for m in thread.messages {
-            changes.push(HistoryChange::Added(meta(m)?));
+            changes.push(HistoryChange::Added(Box::new(meta(m)?)));
         }
         let done = index + 1;
         if done < total && (done == 1 || done % 5 == 0 || changes.len() >= 100) {
@@ -452,7 +519,7 @@ pub fn incremental(
                 let req = Request::MessageGet { id: id.clone() };
                 units += req.cost();
                 match fetch(&req) {
-                    Ok(body) => changes.push(HistoryChange::Added(parse_message(&body)?)),
+                    Ok(body) => changes.push(HistoryChange::Added(Box::new(parse_message(&body)?))),
                     // Deleted since the record was written; a later record says so too.
                     Err(ApiError::NotFound) => {}
                     Err(e) => return Err(SyncError::Api(e)),
@@ -600,7 +667,7 @@ pub fn resync(
     }
     for id in inbox.iter().filter(|id| !local.contains_key(*id)) {
         match get(fetch, &mut units, &Request::MessageGet { id: id.clone() }) {
-            Ok(body) => changes.push(HistoryChange::Added(parse_message(&body)?)),
+            Ok(body) => changes.push(HistoryChange::Added(Box::new(parse_message(&body)?))),
             Err(SyncError::Api(ApiError::NotFound)) => {}
             Err(e) => return Err(e),
         }
@@ -676,7 +743,7 @@ pub fn backfill_step(
         };
         let thread: GmailThread = decode(&body)?;
         for m in thread.messages {
-            changes.push(HistoryChange::Added(meta(m)?));
+            changes.push(HistoryChange::Added(Box::new(meta(m)?)));
         }
     }
     emit(SyncBatch { account, changes, cursor: None }).map_err(SyncError::Store)?;
@@ -714,30 +781,43 @@ pub fn fetch_body(
     body::into_row(parts.gm_id, html.as_deref(), text, parts.attachments).map_err(|e| SyncError::Decode(e.to_string()))
 }
 
-/// Runs a search on Gmail (one page, streaming in the app) and adds the first `max` matches the
-/// cache lacks, with metadata. Returns the matching ids and the units spent.
+/// Commit the metadata and the Gmail-only matches before notifying a reader. A failed
+/// request leaves the previous hit set available offline. Return counts, never UI rows.
 pub fn server_search(
     account: AccountKey,
     query: &str,
-    max: usize,
-    is_known: impl Fn(&str) -> bool,
+    page_token: Option<String>,
+    reader: &crate::store::Reader,
+    store: &crate::store::Store,
     fetch: &mut impl FnMut(&Request) -> Result<String, ApiError>,
-    emit: &mut impl FnMut(SyncBatch) -> Result<(), StoreError>,
-) -> Result<(Vec<String>, u32), SyncError> {
+) -> Result<(usize, u32), SyncError> {
     let mut units = 0;
-    let req = Request::MessagesList { filter: Some(Filter::Query(query.to_owned())), page_token: None };
+    let query = crate::search::normalize(query);
+    let append = page_token.is_some();
+    let req = Request::MessagesList { filter: Some(Filter::Query(query.clone())), page_token };
     let page: IdPage = decode(&get(fetch, &mut units, &req)?)?;
-    let ids: Vec<String> = page.messages.into_iter().take(max).map(|m| m.id).collect();
+    let mut ids = Vec::new();
     let mut changes = Vec::new();
-    for id in ids.iter().filter(|id| !is_known(id)) {
+    for ThreadRef { id } in page.messages {
+        if reader.has_message(account, &id).map_err(SyncError::Store)? {
+            ids.push(id);
+            continue;
+        }
         match get(fetch, &mut units, &Request::MessageGet { id: id.clone() }) {
-            Ok(body) => changes.push(HistoryChange::Added(parse_message(&body)?)),
+            Ok(body) => {
+                changes.push(HistoryChange::Added(Box::new(parse_message(&body)?)));
+                ids.push(id);
+            }
             Err(SyncError::Api(ApiError::NotFound)) => {}
             Err(e) => return Err(e),
         }
     }
-    emit(SyncBatch { account, changes, cursor: None }).map_err(SyncError::Store)?;
-    Ok((ids, units))
+    if !changes.is_empty() {
+        store.apply_sync(SyncBatch { account, changes, cursor: None }).map_err(SyncError::Store)?;
+    }
+    let n = ids.len();
+    store.search_hits(account, query, ids, append, page.next_page_token).map_err(SyncError::Store)?;
+    Ok((n, units))
 }
 
 /// What a sync run does.

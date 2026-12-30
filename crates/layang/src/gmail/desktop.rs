@@ -1,6 +1,7 @@
 //! Qt owns the view and one transient document. Cache requests never wait for Gmail.
 #![allow(unsafe_code, reason = "cxx-qt generates the C++ ABI boundary")]
 #![allow(missing_debug_implementations, reason = "generated signal types and private mail content")]
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -10,7 +11,7 @@ use cxx_qt::{CxxQtThread, CxxQtType, Initialize, Threading};
 use cxx_qt_lib::QString;
 use engine::model::{AccountKey, INBOX, Intent, LabelChange, Labels, OpId, StoreEvent, ThreadKey, ThreadRow};
 use engine::oauth::{self, OAuthError};
-use engine::store::{Reader, Store};
+use engine::store::{Reader, SEARCH_PAGE, Store};
 use engine::sync::{self, ApiError, Request};
 use serde_json::{Value, json};
 
@@ -38,7 +39,7 @@ mod ffi {
         #[qinvokable]
         fn select_all(self: &Mailbox);
         #[qinvokable]
-        fn selection_labels(self: &Mailbox, threads: &QString);
+        fn selection_labels(self: &Mailbox, threads: &QString, moving: bool);
         #[qinvokable]
         fn open(self: &Mailbox, thread: i64);
         #[qinvokable]
@@ -46,13 +47,19 @@ mod ffi {
         #[qinvokable]
         fn change(self: &Mailbox, request: &QString);
         #[qinvokable]
-        fn search(self: &Mailbox, query: &QString, server: bool);
+        fn search(self: &Mailbox, query: &QString);
+        #[qinvokable]
+        fn load_more(self: &Mailbox);
+        #[qinvokable]
+        fn suggest(self: &Mailbox, prefix: &QString);
         #[qinvokable]
         fn undo(self: &Mailbox, op: i64);
         #[qinvokable]
         fn refresh(self: &Mailbox);
         #[qinvokable]
-        fn signin(self: Pin<&mut Mailbox>);
+        fn signin(self: Pin<&mut Mailbox>, expected: i64);
+        #[qinvokable]
+        fn remove_account(self: Pin<&mut Mailbox>, account: i64);
         #[qinvokable]
         fn cancel_auth(self: &Mailbox);
         fn document(self: &Mailbox, url: &QString) -> QString;
@@ -64,16 +71,26 @@ mod ffi {
 enum Command {
     Folder(String, i64, u64),
     Rename(AccountKey, String),
-    Search(String, bool, u64),
-    Results(Vec<String>, u64),
+    Search(String, u64),
+    LoadMore(u64),
+    Suggest(String),
+    Results(AccountKey, Option<ApiError>, u64),
+    Connectivity(AccountKey, bool),
     Page(u32),
     SelectAll,
-    SelectionLabels(Vec<i64>),
+    SelectionLabels(Vec<i64>, bool),
     Open(ThreadKey),
     Read(String, u64),
     Change(String),
     Undo(i64),
-    SignedIn,
+    SignIn {
+        expected: AccountKey,
+        sub: String,
+        email: String,
+        token: zeroize::Zeroizing<String>,
+        reply: mpsc::Sender<Result<(), OAuthError>>,
+    },
+    Remove(AccountKey),
     Refresh,
     Reload,
 }
@@ -117,10 +134,16 @@ impl ffi::Mailbox {
     fn rename_account(&self, account: i64, name: &QString) {
         self.send(Command::Rename(AccountKey(account), name.to_string()));
     }
-    fn search(&self, query: &QString, server: bool) {
+    fn search(&self, query: &QString) {
         self.selection.fetch_add(1, Ordering::Relaxed);
         let view = self.view.fetch_add(1, Ordering::Relaxed) + 1;
-        self.send(Command::Search(query.to_string(), server, view));
+        self.send(Command::Search(query.to_string(), view));
+    }
+    fn load_more(&self) {
+        self.send(Command::LoadMore(self.view.load(Ordering::Relaxed)));
+    }
+    fn suggest(&self, prefix: &QString) {
+        self.send(Command::Suggest(prefix.to_string()));
     }
     fn page(&self, offset: u32) {
         self.send(Command::Page(offset));
@@ -128,9 +151,9 @@ impl ffi::Mailbox {
     fn select_all(&self) {
         self.send(Command::SelectAll);
     }
-    fn selection_labels(&self, threads: &QString) {
+    fn selection_labels(&self, threads: &QString, moving: bool) {
         if let Ok(ids) = serde_json::from_str(&threads.to_string()) {
-            self.send(Command::SelectionLabels(ids));
+            self.send(Command::SelectionLabels(ids, moving));
         }
     }
     fn open(&self, thread: i64) {
@@ -155,7 +178,12 @@ impl ffi::Mailbox {
             auth.cancel();
         }
     }
-    fn signin(mut self: Pin<&mut Self>) {
+    fn remove_account(mut self: Pin<&mut Self>, account: i64) {
+        self.selection.fetch_add(1, Ordering::Relaxed);
+        self.as_mut().rust_mut().document = None;
+        self.send(Command::Remove(AccountKey(account)));
+    }
+    fn signin(mut self: Pin<&mut Self>, expected: i64) {
         if self.auth.is_some() {
             return;
         }
@@ -165,12 +193,24 @@ impl ffi::Mailbox {
             return;
         };
         self.as_mut().rust_mut().auth = Some(auth.cancellation());
+        let commands = self.commands.clone();
         emit(&ui, json!({"type":"browser","url":auth.url}));
         std::thread::spawn(move || {
             engine_heap::tag_thread();
             let result = super::Http::new().map_err(|_| OAuthError::Api(ApiError::Transient)).and_then(|http| {
                 auth.finish(&http, &client, Duration::from_mins(15), |signed| {
-                    super::save_account(&state_dir().map_err(|_| OAuthError::Storage)?, signed)
+                    let (reply, result) = mpsc::channel();
+                    commands
+                        .ok_or(OAuthError::Storage)?
+                        .send(Command::SignIn {
+                            expected: AccountKey(expected),
+                            sub: signed.sub.clone(),
+                            email: signed.email.clone(),
+                            token: signed.refresh_token.clone(),
+                            reply,
+                        })
+                        .map_err(|_| OAuthError::Storage)?;
+                    result.recv().map_err(|_| OAuthError::Storage)?
                 })
             });
             let state = match result {
@@ -183,9 +223,6 @@ impl ffi::Mailbox {
             };
             let _ = ui.queue(move |mut mail| {
                 mail.as_mut().rust_mut().auth = None;
-                if state == "ready" {
-                    mail.send(Command::SignedIn);
-                }
                 mail.update(&QString::from(json!({"type":"authResult","state":state}).to_string()));
             });
         });
@@ -209,8 +246,8 @@ fn emit_view(ui: &Ui, view: u64, event: Value) {
     });
 }
 
-fn status(ui: &Ui, state: &str) {
-    emit(ui, json!({"type":"status","state":state}));
+fn status(ui: &Ui, account: AccountKey, state: &str) {
+    emit(ui, json!({"type":"status","account":account.0,"state":state}));
 }
 
 fn failure_state(error: ApiError) -> &'static str {
@@ -265,7 +302,7 @@ fn deliver(
 enum Network {
     SignedIn,
     Fetch(String, u64),
-    Search(String, u64),
+    Search(String, u64, Option<String>),
     Refresh,
     Flush,
 }
@@ -277,37 +314,45 @@ fn serve(
     view: Arc<AtomicU64>,
 ) -> Result<(), String> {
     let dir = state_dir()?;
-    if !dir.join("account").exists() && !dir.join("refresh-token").exists() {
-        status(ui, "firstRun");
-        loop {
-            match commands.recv() {
-                Ok(Command::SignedIn) => break,
-                Ok(_) => (),
-                Err(_) => return Ok(()),
-            }
-        }
+    if dir.join("refresh-token").exists() {
+        super::migrate_token_file(&dir, &super::client()?)?;
     }
-    let client = super::client().inspect_err(|_| status(ui, "auth"))?;
-    let mut session = Session::connect(client, &dir)?;
-    let reader = Reader::open(&dir.join("mail.db")).map_err(err)?;
-    let (tx, rx) = mpsc::channel();
+    let db = dir.join("mail.db");
+    let (store, events) = Store::open(&db, engine_heap::tag_thread).map_err(err)?;
+    let reader = Reader::open(&db).map_err(err)?;
+    if dir.join("account").try_exists().map_err(err)? {
+        let sub = std::fs::read_to_string(dir.join("account")).map_err(err)?;
+        store.add_account(ACCOUNT).map_err(err)?;
+        store.bind_account(ACCOUNT, sub.trim()).map_err(err)?;
+    }
     let mut cache = Cache {
         reader,
-        store: session.store.clone(),
-        events: session.events.take().ok_or("missing store events")?,
+        store: Arc::new(store),
+        events,
         label: String::new(),
         view: 0,
         matches: Vec::new(),
-        server_ids: Vec::new(),
+        search_limit: SEARCH_PAGE,
+        searches: BTreeMap::new(),
+        offline: std::collections::BTreeSet::new(),
         names: std::collections::BTreeMap::new(),
         scope: None,
         accounts: Vec::new(),
         opened: ACCOUNT,
         undo: Batch::default(),
-        network: tx,
+        workers: BTreeMap::new(),
+        selection,
+        current_view: view,
     };
-    let target = ui.clone();
-    std::thread::spawn(move || network(session, &target, &rx, &selection, &view));
+    let accounts = cache.reader.accounts().map_err(err)?;
+    if accounts.is_empty() {
+        status(ui, AccountKey(0), "firstRun");
+    }
+    for (key, _) in accounts {
+        if let Some(sub) = cache.reader.account_sub(key).map_err(err)? {
+            cache.start(ui, key, sub);
+        }
+    }
     let mut next_wake = Instant::now();
     loop {
         let command = if Instant::now() >= next_wake {
@@ -402,25 +447,120 @@ struct Cache {
     label: String,
     view: u64,
     matches: Vec<ThreadRow>,
-    server_ids: Vec<String>,
+    search_limit: usize,
+    searches: BTreeMap<AccountKey, &'static str>,
+    offline: std::collections::BTreeSet<AccountKey>,
     names: std::collections::BTreeMap<AccountKey, Vec<(String, String)>>,
     scope: Option<AccountKey>,
     accounts: Vec<AccountKey>,
     opened: AccountKey,
     undo: Batch,
-    network: mpsc::Sender<Network>,
+    workers: BTreeMap<AccountKey, (mpsc::Sender<Network>, std::thread::JoinHandle<()>)>,
+    selection: Arc<AtomicU64>,
+    current_view: Arc<AtomicU64>,
 }
 
 impl Cache {
-    fn selection_labels(&self, ui: &Ui, threads: &[i64]) -> engine::store::Result<()> {
-        let mut counts = std::collections::BTreeMap::new();
+    fn start(&mut self, ui: &Ui, key: AccountKey, sub: String) {
+        if let Some((tx, _)) = self.workers.get(&key) {
+            let _ = tx.send(Network::SignedIn);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let (selection, view) = (self.selection.clone(), self.current_view.clone());
+        let store = self.store.clone();
+        let target = ui.clone();
+        let worker = std::thread::spawn(move || {
+            engine_heap::tag_thread();
+            let session = state_dir()
+                .and_then(|dir| Reader::open(&dir.join("mail.db")).map_err(err))
+                .and_then(|reader| Session::for_account(key, sub, store, reader));
+            match session {
+                Ok(session) => network(session, &target, &rx, &selection, &view),
+                Err(_) => status(&target, key, "auth"),
+            }
+        });
+        self.workers.insert(key, (tx, worker));
+    }
+
+    fn sign_in(
+        &mut self,
+        ui: &Ui,
+        expected: AccountKey,
+        sub: String,
+        email: &str,
+        token: &str,
+    ) -> Result<(), OAuthError> {
+        if expected.0 != 0 && self.reader.account_sub(expected).map_err(|_| OAuthError::Storage)?.as_ref() != Some(&sub)
+        {
+            return Err(OAuthError::WrongAccount);
+        }
+        super::Vault::open().and_then(|vault| vault.save(&sub, token)).map_err(|_| OAuthError::Storage)?;
+        let key = self.store.register_account(&sub, email).map_err(|_| OAuthError::Storage)?;
+        self.start(ui, key, sub);
+        Ok(())
+    }
+
+    fn remove(&mut self, ui: &Ui, key: AccountKey) -> engine::store::Result<()> {
+        let sub = self.reader.account_sub(key)?;
+        if let Some((tx, worker)) = self.workers.remove(&key) {
+            drop(tx);
+            let _ = worker.join();
+        }
+        if let Some(sub) = sub
+            && super::Vault::open().and_then(|vault| vault.delete(&sub)).is_err()
+        {
+            self.start(ui, key, sub);
+            emit(ui, json!({"type":"error","text":"Unlock the keyring to remove this account."}));
+            return Ok(());
+        }
+        if key == ACCOUNT {
+            let path = state_dir().map_err(|_| engine::store::StoreError::Closed)?.join("account");
+            if let Err(e) = std::fs::remove_file(path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(engine::store::StoreError::Corrupt(e));
+            }
+        }
+        self.store.remove_account(key)?;
+        self.undo.ops.clear();
+        self.searches.remove(&key);
+        self.offline.remove(&key);
+        if self.scope == Some(key) {
+            self.scope = None;
+        }
+        emit(ui, json!({"type":"removed","account":key.0}));
+        if self.reader.accounts()?.is_empty() {
+            status(ui, AccountKey(0), "firstRun");
+        }
+        Ok(())
+    }
+
+    fn selection_labels(&self, ui: &Ui, threads: &[i64], moving: bool) -> engine::store::Result<()> {
+        let Some(&first) = threads.first() else { return Ok(()) };
+        let owner = self.reader.thread_account(ThreadKey(first))?;
+        let mut counts = BTreeMap::new();
         for &key in threads {
-            let owner = self.reader.thread_account(ThreadKey(key))?;
+            if self.reader.thread_account(ThreadKey(key))? != owner {
+                emit_view(
+                    ui,
+                    self.view,
+                    json!({"type":"error","text":"Select conversations in one account to change labels."}),
+                );
+                return Ok(());
+            }
+            if moving {
+                continue;
+            }
             for id in self.reader.thread_labels(owner, ThreadKey(key))? {
                 *counts.entry(id).or_insert(0_usize) += 1;
             }
         }
-        emit_view(ui, self.view, json!({"type":"selectionLabels","threads":threads,"counts":counts}));
+        emit_view(
+            ui,
+            self.view,
+            json!({"type":"selectionLabels","threads":threads,"counts":counts,"account":owner.0,"moving":moving}),
+        );
         Ok(())
     }
 
@@ -444,42 +584,86 @@ impl Cache {
                 self.scope = (account != 0).then_some(AccountKey(account));
                 self.view = view;
                 self.label = label;
-                self.server_ids.clear();
+                self.searches.clear();
                 self.matches.clear();
             }
-            Command::Search(query, server, view) => {
-                self.view = view;
-                self.label = format!("~search:{query}");
-                self.server_ids.clear();
-                if server && self.accounts.contains(&ACCOUNT) {
-                    let _ = self.network.send(Network::Search(query, view));
+            Command::Suggest(prefix) => {
+                let mut addresses = std::collections::BTreeSet::new();
+                for &key in &self.accounts {
+                    addresses.extend(self.reader.contact_suggestions(key, &prefix)?);
                 }
-            }
-            Command::Results(ids, view) => {
-                if self.view != view {
-                    return Ok(());
-                }
-                self.server_ids = ids;
-            }
-            Command::Reload => (),
-            Command::SignedIn => {
-                let _ = self.network.send(Network::SignedIn);
+                let items: Vec<_> = addresses.into_iter().take(8).collect();
+                emit_view(ui, self.view, json!({"type":"suggestions","prefix":prefix,"items":items}));
                 return Ok(());
             }
+            Command::Search(query, view) => {
+                self.view = view;
+                self.label = format!("~search:{query}");
+                self.searches.clear();
+                self.matches.clear();
+                self.search_limit = SEARCH_PAGE;
+                return self.search_page(ui, &query, SearchAction::Start);
+            }
+            Command::LoadMore(view) => {
+                if self.view == view
+                    && !self.searches.values().any(|s| *s == "pending")
+                    && let Some(query) = self.label.strip_prefix("~search:").map(str::to_owned)
+                {
+                    self.search_limit = self.matches.len() + SEARCH_PAGE;
+                    self.searches.clear();
+                    return self.search_page(ui, &query, SearchAction::More);
+                }
+                return Ok(());
+            }
+            Command::Results(key, error, view) => {
+                if self.view != view || !self.accounts.contains(&key) {
+                    return Ok(());
+                }
+                if let Some(error) = error {
+                    self.searches.insert(key, if error == ApiError::Transient { "offline" } else { "failed" });
+                } else {
+                    self.searches.remove(&key);
+                }
+                if let Some(query) = self.label.strip_prefix("~search:").map(str::to_owned) {
+                    return self.search_page(ui, &query, SearchAction::Received);
+                }
+            }
+            Command::Connectivity(key, online) => {
+                let changed = if online { self.offline.remove(&key) } else { self.offline.insert(key) };
+                if changed && let Some(query) = self.label.strip_prefix("~search:").map(str::to_owned) {
+                    if !online || self.searches.get(&key) != Some(&"offline") {
+                        return self.search_page(ui, &query, SearchAction::Reload);
+                    }
+                    self.searches.remove(&key);
+                    return self.search_page(ui, &query, SearchAction::Reconnect(key));
+                }
+                return Ok(());
+            }
+            Command::Reload => (),
+            Command::SignIn { expected, sub, email, token, reply } => {
+                let result = self.sign_in(ui, expected, sub, &email, &token);
+                drop(token);
+                let _ = reply.send(result);
+            }
+            Command::Remove(key) => self.remove(ui, key)?,
             Command::Refresh => {
-                let _ = self.network.send(Network::Refresh);
+                for (tx, _) in self.workers.values() {
+                    let _ = tx.send(Network::Refresh);
+                }
                 return Ok(());
             }
             Command::Rename(account, name) => self.store.rename_account(account, &name)?,
             Command::SelectAll => return self.select_all(ui),
-            Command::SelectionLabels(threads) => return self.selection_labels(ui, &threads),
+            Command::SelectionLabels(threads, moving) => return self.selection_labels(ui, &threads, moving),
             Command::Page(offset) => return self.page(ui, offset),
             Command::Open(thread) => return self.open(ui, thread),
             Command::Read(id, generation) => {
                 if let Some(body) = self.reader.body(self.opened, &id)? {
                     deliver(ui, &self.reader, self.opened, id, generation, Some(body));
-                } else if self.opened == ACCOUNT && self.reader.has_message(ACCOUNT, &id)? {
-                    let _ = self.network.send(Network::Fetch(id, generation));
+                } else if let Some((tx, _)) = self.workers.get(&self.opened)
+                    && self.reader.has_message(self.opened, &id)?
+                {
+                    let _ = tx.send(Network::Fetch(id, generation));
                 } else {
                     deliver(ui, &self.reader, self.opened, id, generation, None);
                 }
@@ -551,9 +735,20 @@ impl Cache {
             emit(ui, json!({"type":"error","text":"Invalid mailbox change."}));
             return;
         };
-        // A mixed selection must not partially dispatch through the only connected Gmail session.
-        if change.threads.iter().any(|&key| self.reader.thread_account(ThreadKey(key)).ok() != Some(ACCOUNT)) {
-            emit(ui, json!({"type":"error","text":"Select conversations from the connected account to make changes."}));
+        // A Gmail label ID can mean different things in two accounts.
+        let owners: Result<BTreeMap<_, _>, _> = change
+            .threads
+            .iter()
+            .map(|&key| self.reader.thread_account(ThreadKey(key)).map(|owner| (key, owner)))
+            .collect();
+        let Ok(owners) = owners else {
+            emit(ui, json!({"type":"error","text":"The selection changed. Please select the conversations again."}));
+            return;
+        };
+        if matches!(change.action.as_str(), "labels" | "move")
+            && owners.values().any(|key| Some(key) != owners.values().next())
+        {
+            emit(ui, json!({"type":"error","text":"Select conversations in one account to change labels."}));
             return;
         }
         let mut batch = Batch { id: self.undo.id + 1, ops: Vec::new() };
@@ -566,7 +761,8 @@ impl Cache {
                 continue;
             }
             let thread = ThreadKey(key);
-            let Ok(mut ids) = self.reader.thread_labels(ACCOUNT, thread) else {
+            let Some(&owner) = owners.get(&key) else { continue };
+            let Ok(mut ids) = self.reader.thread_labels(owner, thread) else {
                 failed = true;
                 continue;
             };
@@ -574,7 +770,7 @@ impl Cache {
                 ids.insert(INBOX.to_owned());
             }
             let Some(intent) = change.intent(&ids, now) else { continue };
-            if let Ok(op) = self.store.intent(ACCOUNT, thread, intent, now) {
+            if let Ok(op) = self.store.intent(owner, thread, intent, now) {
                 batch.ops.push((thread, op));
                 threads.push(key);
             } else {
@@ -584,7 +780,9 @@ impl Cache {
         if !threads.is_empty() {
             self.undo = batch;
             emit(ui, json!({"type":"changed","action":change.action,"threads":threads,"op":self.undo.id}));
-            let _ = self.network.send(Network::Flush);
+            for (tx, _) in self.workers.values() {
+                let _ = tx.send(Network::Flush);
+            }
         }
         if failed || threads.is_empty() {
             emit(ui, json!({"type":"error","text":"Some conversations could not be changed."}));
@@ -600,7 +798,10 @@ impl Cache {
         for (thread, journal) in self.undo.ops.drain(..) {
             let result = match journal {
                 Some(id) => self.store.undo(id),
-                None => self.store.intent(ACCOUNT, thread, Intent::Unsnooze, now_ms()),
+                None => self
+                    .reader
+                    .thread_account(thread)
+                    .and_then(|owner| self.store.intent(owner, thread, Intent::Unsnooze, now_ms())),
             };
             if result.is_ok() {
                 threads.push(thread.0);
@@ -608,7 +809,9 @@ impl Cache {
         }
         if !threads.is_empty() {
             emit(ui, json!({"type":"undone","threads":threads,"thread":threads[0],"op":op}));
-            let _ = self.network.send(Network::Flush);
+            for (tx, _) in self.workers.values() {
+                let _ = tx.send(Network::Flush);
+            }
         }
         if threads.len() != count {
             emit(ui, json!({"type":"error","text":"Some changes could not be undone."}));
@@ -675,34 +878,82 @@ impl Cache {
                 "localName":name,"labels":labels,"aliases":aliases}));
         }
         emit_view(ui, self.view, json!({"type":"folders","accounts":directory}));
-        let count = if let Some(query) = self.label.strip_prefix("~search:") {
-            self.matches = self.reader.search(&self.accounts, query, 500)?.unwrap_or_default();
-            let server = self.reader.rows_for_messages(ACCOUNT, &self.server_ids)?;
-            let mut seen: std::collections::BTreeSet<_> = self.matches.iter().map(|row| row.thread).collect();
-            self.matches.extend(server.into_iter().filter(|row| seen.insert(row.thread)));
-            self.matches.sort_by_key(|row| std::cmp::Reverse((row.time, row.thread)));
-            json!(self.matches.len())
+        if let Some(query) = self.label.strip_prefix("~search:").map(str::to_owned) {
+            return self.search_page(ui, &query, SearchAction::Reload);
+        }
+        emit_view(ui, self.view, json!({"type":"folder","label":self.label,"count":total}));
+        Ok(())
+    }
+
+    fn search_page(&mut self, ui: &Ui, query: &str, action: SearchAction) -> engine::store::Result<()> {
+        let mut page = self.reader.search_page(&self.accounts, query, self.search_limit)?;
+        let more =
+            page.local_more || page.next.keys().any(|k| self.workers.contains_key(k) && !self.offline.contains(k));
+        // Keep the prefix in place even when Gmail returns a newer thread on a later page.
+        if matches!(action, SearchAction::More | SearchAction::Received) {
+            let seen: std::collections::BTreeSet<_> = self.matches.iter().map(|r| r.thread).collect();
+            self.matches.extend(
+                page.rows
+                    .into_iter()
+                    .filter(|r| !seen.contains(&r.thread))
+                    .take(self.search_limit - self.matches.len()),
+            );
         } else {
-            json!(total)
-        };
-        emit_view(ui, self.view, json!({"type":"folder","label":self.label,"count":count}));
+            self.matches = page.rows;
+        }
+        for &key in &self.accounts {
+            if self.searches.contains_key(&key)
+                || matches!(action, SearchAction::Reload)
+                || matches!(action, SearchAction::Reconnect(k) if k != key)
+            {
+                continue;
+            }
+            let token = if matches!(action, SearchAction::Start | SearchAction::Reconnect(_))
+                && self.search_limit == SEARCH_PAGE
+                && page.first.contains(&key)
+            {
+                None
+            } else if self.search_limit > SEARCH_PAGE
+                && self.matches.len() < self.search_limit
+                && let Some(token) = page.next.remove(&key)
+            {
+                Some(token)
+            } else {
+                continue;
+            };
+            let state = if !self.offline.contains(&key)
+                && let Some((tx, _)) = self.workers.get(&key)
+            {
+                let _ = tx.send(Network::Search(query.to_owned(), self.view, token));
+                "pending"
+            } else {
+                "offline"
+            };
+            self.searches.insert(key, state);
+        }
+        let state = ["pending", "offline", "failed"].into_iter().find(|s| self.searches.values().any(|v| v == s));
+        emit_view(
+            ui,
+            self.view,
+            json!({"type":"folder","label":self.label,"count":self.matches.len(),"searchState":state,"more":more}),
+        );
         Ok(())
     }
 }
 
 /// Debug builds only: `LAYANG_FIXTURE` stands in for Gmail so screenshots never reach a real account.
-/// It sends the status a real sync would end in: `download` (first download, 1,240 of about 5,000),
+/// Each account's sync ends in the given status: `download` (first download, 1,240 of about 5,000),
 /// `quota`, `portal`, or anything else for a healthy sync. Refresh reloads the cached view.
 #[cfg(debug_assertions)]
-fn fixture_network(ui: &Ui, rx: &mpsc::Receiver<Network>, script: &str) {
+fn fixture_network(ui: &Ui, account: AccountKey, rx: &mpsc::Receiver<Network>, script: &str) {
     match script {
         "download" => {
-            status(ui, "downloading");
-            emit(ui, json!({"type":"progress", "done":1240, "total":5000}));
+            status(ui, account, "downloading");
+            emit(ui, json!({"type":"progress", "account":account.0, "done":1240, "total":5000}));
         }
-        "quota" => status(ui, failure_state(ApiError::Quota)),
-        "portal" => status(ui, failure_state(ApiError::PortalMissing)),
-        _ => status(ui, "ok"),
+        "quota" => status(ui, account, failure_state(ApiError::Quota)),
+        "portal" => status(ui, account, failure_state(ApiError::PortalMissing)),
+        _ => status(ui, account, "ok"),
     }
     while let Ok(event) = rx.recv() {
         if matches!(event, Network::Refresh) {
@@ -711,12 +962,21 @@ fn fixture_network(ui: &Ui, rx: &mpsc::Receiver<Network>, script: &str) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SearchAction {
+    Start,
+    More,
+    Received,
+    Reconnect(AccountKey),
+    Reload,
+}
+
 fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selection: &AtomicU64, view: &AtomicU64) {
-    engine_heap::tag_thread();
+    let account = session.account;
     #[cfg(debug_assertions)]
     if let Ok(script) = std::env::var("LAYANG_FIXTURE") {
         drop(session);
-        return fixture_network(ui, rx, &script);
+        return fixture_network(ui, account, rx, &script);
     }
     let mut next = Instant::now();
     let mut flush = None;
@@ -732,32 +992,24 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
                 }
                 let body = sync::fetch_body(&id, &mut |req| session.gmail.fetch(req), &mut 0)
                     .ok()
-                    .and_then(|row| session.store.store_bodies(ACCOUNT, vec![row], now_ms()).ok())
-                    .and_then(|()| session.reader.body(ACCOUNT, &id).ok().flatten());
-                deliver(ui, &session.reader, ACCOUNT, id, generation, body);
+                    .and_then(|row| session.store.store_bodies(account, vec![row], now_ms()).ok())
+                    .and_then(|()| session.reader.body(account, &id).ok().flatten());
+                deliver(ui, &session.reader, account, id, generation, body);
                 false
             }
-            Ok(Network::Search(query, generation)) => {
+            Ok(Network::Search(query, generation, token)) => {
                 let current = || view.load(Ordering::Relaxed) == generation;
                 if !current() {
                     continue;
                 }
-                let result = sync::server_search(
-                    ACCOUNT,
-                    &query,
-                    64,
-                    |id| session.reader.has_message(ACCOUNT, id).unwrap_or(false),
-                    &mut |req| if current() { session.gmail.fetch(req) } else { Err(ApiError::Transient) },
-                    &mut |batch| session.store.apply_sync(batch),
-                );
+                let result = sync::server_search(account, &query, token, &session.reader, &session.store, &mut |req| {
+                    if current() { session.gmail.fetch(req) } else { Err(ApiError::Transient) }
+                });
                 if !current() {
                     continue;
                 }
-                if let Ok((ids, _)) = result {
-                    let _ = ui.queue(move |mail| mail.send(Command::Results(ids, generation)));
-                } else if session.gmail.failure.is_none() {
-                    emit_view(ui, generation, json!({"type":"error","text":"Could not search Gmail."}));
-                }
+                let error = result.err().map(|_| session.gmail.failure.unwrap_or(ApiError::Permanent(500)));
+                let _ = ui.queue(move |mail| mail.send(Command::Results(account, error, generation)));
                 false
             }
             Ok(Network::Flush) => {
@@ -776,13 +1028,13 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
                 if manual {
                     session.gmail.access.desktop(engine::oauth::DesktopEvent::Retry);
                 }
-                let before = session.reader.history_cursor(ACCOUNT).ok();
+                let before = session.reader.history_cursor(account).ok();
                 if manual || before == Some(None) {
-                    status(ui, "downloading");
+                    status(ui, account, "downloading");
                 }
                 let ok = session
                     .sync(50, |done, total| {
-                        emit(ui, json!({"type":"progress", "done":done, "total":total}));
+                        emit(ui, json!({"type":"progress", "account":account.0, "done":done, "total":total}));
                         let _ = ui.queue(|mail| mail.send(Command::Reload));
                     })
                     .is_ok();
@@ -791,14 +1043,18 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
                     directory = false;
                 }
                 if session.gmail.failure.is_none() {
-                    status(ui, if ok { "ok" } else { "offline" });
+                    status(ui, account, if ok { "ok" } else { "offline" });
+                    let _ = ui.queue(move |mail| mail.send(Command::Connectivity(account, ok)));
                 }
                 next = Instant::now() + Duration::from_secs(if ok { 15 } else { 60 });
-                changed || manual || before != session.reader.history_cursor(ACCOUNT).ok()
+                changed || manual || before != session.reader.history_cursor(account).ok()
             }
         };
         if let Some(error) = session.gmail.failure {
-            status(ui, failure_state(error));
+            status(ui, account, failure_state(error));
+            if error == ApiError::Transient {
+                let _ = ui.queue(move |mail| mail.send(Command::Connectivity(account, false)));
+            }
         }
         if reload {
             let _ = ui.queue(|mail| mail.send(Command::Reload));
@@ -808,9 +1064,10 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
 
 impl Session {
     fn directory(&mut self) -> Result<(), String> {
+        let prefix = if self.account == ACCOUNT { String::new() } else { format!("{}:", self.account.0) };
         let profile: Value = serde_json::from_str(&self.gmail.fetch(&Request::Profile).map_err(err)?).map_err(err)?;
         if let Some(email) = profile["emailAddress"].as_str() {
-            self.store.set_setting("email", email).map_err(err)?;
+            self.store.set_setting(&format!("{prefix}email"), email).map_err(err)?;
         }
         let labels: Value = serde_json::from_str(&self.gmail.fetch(&Request::LabelsList).map_err(err)?).map_err(err)?;
         let mut names: Vec<_> = labels["labels"]
@@ -831,9 +1088,9 @@ impl Session {
                 .filter(|a| a["isPrimary"] == true || a["verificationStatus"] == "accepted")
                 .filter_map(|a| Some(json!({"email":a["sendAsEmail"].as_str()?,"name":a["displayName"]})))
                 .collect();
-            self.store.set_setting("sendAs", &json!(aliases).to_string()).map_err(err)?;
+            self.store.set_setting(&format!("{prefix}sendAs"), &json!(aliases).to_string()).map_err(err)?;
         }
-        self.store.set_setting("labels", &json!(names).to_string()).map_err(err)
+        self.store.set_setting(&format!("{prefix}labels"), &json!(names).to_string()).map_err(err)
     }
 }
 

@@ -20,6 +20,7 @@ ListView {
     property bool ready: false
     // The first download has no rows yet: draw the mockup's shorter placeholders under the progress header.
     property bool downloading: false
+    property bool hasMore: false
 
     function reset(total, changedFolder) {
         const previous = contentY - originY
@@ -28,10 +29,11 @@ ListView {
         ready = !changedFolder
         model = total
         if (changedFolder) {
+            hasMore = false
             cursor = -1
             positionViewAtBeginning()
         } else if (previous > 0 && count) {
-            contentY = originY + Math.max(0, Math.min(previous, count * rowHeight - height))
+            contentY = originY + Math.max(0, Math.min(previous, count * rowHeight + (footerItem?.height ?? 0) - height))
         }
         Qt.callLater(requestVisible)
     }

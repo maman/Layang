@@ -44,6 +44,5 @@
     <file>qml/ComposeInline.qml</file>
     <file>qml/ComposeForm.qml</file>
     <file>qml/ComposeSchedule.qml</file>
-    <file>qml/ComposeSending.qml</file>
   </qresource>
 </RCC>

@@ -15,6 +15,34 @@ use serde_json::{Value, json};
 const A: AccountKey = AccountKey(1);
 
 #[test]
+fn forwarding_requires_an_accepted_destination_before_posting() {
+    let mut created = Vec::new();
+    let mut gmail = |request: &Request| match request {
+        Request::ForwardingAddresses => Ok(json!({"forwardingAddresses":[
+            {"forwardingEmail":"pending@example.invalid","verificationStatus":"pending"},
+            {"forwardingEmail":"ready@example.invalid","verificationStatus":"accepted"}
+        ]})
+        .to_string()),
+        Request::CreateForwardingFilter { .. } => {
+            assert_eq!(request.path(), "settings/filters?fields=id");
+            created.push(serde_json::from_str::<Value>(&request.body().unwrap()).unwrap());
+            Ok(json!({"id":"f1"}).to_string())
+        }
+        _ => Err(ApiError::Permanent(400)),
+    };
+    let query = "subject:invoices";
+    assert_eq!(engine::sync::create_forwarding_filter(query, "ready@example.invalid", &mut gmail).unwrap(), "f1");
+    assert!(matches!(
+        engine::sync::create_forwarding_filter(query, "pending@example.invalid", &mut gmail),
+        Err(SyncError::UnverifiedForwardingAddress)
+    ));
+    assert_eq!(
+        created,
+        [json!({"criteria":{"query":"subject:invoices"},"action":{"forward":"ready@example.invalid"}})]
+    );
+}
+
+#[test]
 fn draft_transfer_checkpoints_the_copy_before_delete_and_undo_restores_original_mime() {
     let mut db = Db::new("draft-transfer");
     let b = AccountKey(2);
@@ -161,20 +189,25 @@ fn labels(ls: &[&str]) -> Labels {
     ls.iter().map(|s| (*s).to_owned()).collect()
 }
 
-fn meta(id: &str, thread: &str, ts: i64, ls: &[&str]) -> MessageMeta {
-    MessageMeta {
+fn meta(id: &str, thread: &str, ts: i64, ls: &[&str]) -> Box<MessageMeta> {
+    Box::new(MessageMeta {
         gm_id: id.into(),
         gm_thread_id: thread.into(),
         internal_ts: ts,
         from: "Ann <ann@example.com>".into(),
         to: String::new(),
         cc: String::new(),
+        bcc: String::new(),
+        list_id: String::new(),
+        delivered_to: String::new(),
+        rfc822_id: String::new(),
+        size_estimate: 0,
         mailing_list: false,
         failed_sender_domain: None,
         subject: thread.into(),
         snippet: String::new(),
         labels: labels(ls),
-    }
+    })
 }
 
 /// A Gmail mock serving `history.list` two records a page and `messages.get` metadata.
@@ -266,6 +299,8 @@ impl MockGmail {
                 if found { Ok(json!({ "id": id }).to_string()) } else { Err(ApiError::NotFound) }
             }
             Request::SendAsList
+            | Request::ForwardingAddresses
+            | Request::CreateForwardingFilter { .. }
             | Request::MessageFull { .. }
             | Request::AttachmentGet { .. }
             | Request::Watch { .. } => Err(ApiError::Permanent(400)),
@@ -638,6 +673,79 @@ fn gmail_with(messages: &[(&str, &str, i64, &[&str])], history_id: u64) -> MockG
     }
 }
 
+#[test]
+fn gmail_accounts_sync_and_archive_independently_and_removal_purges_the_cache() {
+    let mut db = Db::new("account-removal");
+    let s = db.store();
+    let r = &db.reader;
+    assert_eq!(r.account_sub(A).unwrap(), None);
+    s.bind_account(A, "personal").unwrap();
+    s.bind_account(A, "personal").unwrap();
+    assert!(s.bind_account(A, "someone-else").is_err());
+    assert_eq!(s.register_account("personal", "me@example.invalid").unwrap(), A);
+    let b = s.register_account("work", "old@example.invalid").unwrap();
+    assert_ne!(b, A);
+    assert_eq!(r.account_sub(b).unwrap().as_deref(), Some("work"));
+    let prefix = format!("{}:", b.0);
+    for (account, cursor) in [(A, 100), (b, 200)] {
+        // Both mailboxes deliberately use the same Gmail identifiers.
+        let mut gmail = gmail_with(&[("m", "t", 1000, &[INBOX, "UNREAD"])], cursor);
+        engine::sync::bootstrap(account, 50, &mut |req| gmail.handle(req), &mut |batch, _, _| s.apply_sync(batch))
+            .unwrap();
+        assert_eq!(r.history_cursor(account).unwrap(), Some(HistoryId(cursor)));
+        assert_eq!(r.count(account, View::Inbox).unwrap().threads, 1);
+    }
+    assert_eq!(s.register_account("work", "work@example.invalid").unwrap(), b);
+    assert_eq!(r.setting(&format!("{prefix}email")).unwrap().as_deref(), Some("work@example.invalid"));
+    let unified = || r.unified_page(&[A, b], INBOX, None, 10).unwrap();
+    assert_eq!(unified().len(), 2);
+    let t = r.thread_key(b, "t").unwrap().unwrap();
+    s.intent(b, t, Intent::Archive, 0).unwrap();
+    assert_eq!(r.count(b, View::Inbox).unwrap().threads, 0);
+    assert_eq!(r.count(A, View::Inbox).unwrap().threads, 1);
+    assert_eq!(unified().len(), 1);
+    assert_eq!(unified()[0].thread, db.thread("t"));
+
+    s.transfer_draft(DraftTransfer {
+        source: b,
+        destination: A,
+        source_id: "draft".into(),
+        original: vec![1],
+        replacement: vec![2],
+    })
+    .unwrap();
+    assert_eq!(r.pending_ops(A).unwrap(), 1);
+    let body = engine::body::into_row("m".into(), None, Some("confidential".into()), vec![]).unwrap();
+    s.store_bodies(b, vec![body], 0).unwrap();
+    s.set_setting(&format!("{prefix}labels"), "work").unwrap();
+    s.remove_account(b).unwrap();
+    assert_eq!(r.accounts().unwrap(), [(A, None)]);
+    assert_eq!(r.account_sub(b).unwrap(), None);
+    assert_eq!(r.history_cursor(b).unwrap(), None);
+    assert_eq!(r.pending_ops(A).unwrap() + r.pending_ops(b).unwrap(), 0);
+    assert!(!r.has_message(b, "m").unwrap());
+    assert!(r.has_message(A, "m").unwrap());
+    assert_eq!(r.setting("email").unwrap().as_deref(), Some("me@example.invalid"));
+    assert_eq!(r.setting(&format!("{prefix}email")).unwrap(), None);
+    assert_eq!(r.setting(&format!("{prefix}labels")).unwrap(), None);
+    assert!(s.apply_sync(SyncBatch { account: b, changes: vec![], cursor: Some(HistoryId(201)) }).is_err());
+    let path = db.dir.join("mail.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    for table in ["body", "draft_transfer", "pending_op"] {
+        assert_eq!(
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get::<_, i64>(0)).unwrap(),
+            0
+        );
+    }
+    assert_eq!(r.search(&[A, b], "confidential", 10).unwrap().unwrap(), []);
+    db.store = None;
+    let (store, _) = Store::open(&path, || {}).unwrap();
+    assert!(store.register_account("work", "work@example.invalid").unwrap().0 > b.0);
+    store.remove_account(A).unwrap();
+    assert_eq!(r.setting("email").unwrap(), None);
+    assert!(store.bind_account(A, "personal").is_err());
+}
+
 fn fetched(gmail: &MockGmail) -> Vec<String> {
     gmail
         .calls
@@ -781,18 +889,203 @@ fn bodies_are_stored_compressed_and_searchable_locally_and_server_search_adds_wh
     assert_eq!(subjects("is:unread"), Some(vec!["B".to_owned()]));
     assert_eq!(subjects("from:ann in:inbox"), Some(vec!["B".to_owned(), "A".to_owned()]));
     assert_eq!(subjects("meeting is:unread"), Some(vec![]));
-    assert_eq!(subjects("label:work"), None, "user labels go to the server");
+    assert_eq!(subjects("label:work"), Some(vec![]));
+    assert_eq!(subjects("filename:pdf"), Some(vec!["A".to_owned()]));
 
     let mut gmail = gmail_with(&[("m9", "t9", 9_000, &["Label_9"])], 10);
     gmail.messages.get_mut("m9").unwrap()["payload"]["headers"][1]["value"] = json!("budget report");
-    let known = |id: &str| db.reader.has_message(A, id).unwrap();
-    let (ids, units) = engine::sync::server_search(A, "budget", 20, known, &mut |r| gmail.handle(r), &mut |b| {
-        db.store().apply_sync(b)
-    })
+    let query = "inside attachment";
+    assert_eq!(subjects(query), Some(vec![]));
+    let mut remote = |r: &Request| match r {
+        Request::MessagesList { filter: Some(Filter::Query(q)), .. } if q == query => {
+            Ok(json!({"messages":[{"id":"m9"}]}).to_string())
+        }
+        _ => gmail.handle(r),
+    };
+    assert_eq!(engine::sync::server_search(A, query, None, &db.reader, db.store(), &mut remote).unwrap(), (1, 25));
+    assert_eq!(subjects(query), Some(vec!["budget report".to_owned()]));
+    let offline = Reader::open(&db.dir.join("mail.db")).unwrap();
+    assert_eq!(offline.search(&[A], " inside   attachment ", 10).unwrap().unwrap()[0].subject, "budget report");
+    assert_eq!(offline.search(&[AccountKey(2)], query, 10).unwrap().unwrap(), []);
+    assert!(
+        engine::sync::server_search(A, query, None, &db.reader, db.store(), &mut |_| Err(ApiError::Transient)).is_err()
+    );
+    assert_eq!(subjects(query), Some(vec!["budget report".to_owned()]));
+    db.store()
+        .apply_sync(SyncBatch {
+            account: A,
+            changes: vec![HistoryChange::LabelsAdded { gm_id: "m9".into(), labels: labels(&["TRASH"]) }],
+            cursor: None,
+        })
+        .unwrap();
+    assert_eq!(subjects(query), Some(vec![]));
+}
+
+#[test]
+fn search_threshold_counts_threads_in_scope_and_reads_local_pages_first() {
+    let db = Db::new("threshold");
+    let b = AccountKey(2);
+    db.store().add_account(b).unwrap();
+    let add = |account, range: std::ops::Range<i64>| {
+        let changes =
+            range.map(|i| HistoryChange::Added(meta(&i.to_string(), &format!("trip {i}"), i, &[INBOX]))).collect();
+        db.store().apply_sync(SyncBatch { account, changes, cursor: None }).unwrap();
+    };
+    let mut calls = Vec::new();
+    for count in [0, 4, 5, 30] {
+        match count {
+            4 => add(A, 0..4),
+            5 => add(b, 4..5),
+            30 => add(A, 5..30),
+            _ => (),
+        }
+        let page = db.reader.search_page(&[A, b], "trip", 25).unwrap();
+        assert_eq!(page.rows.len(), count.min(25));
+        assert_eq!(page.local_more, count > 25);
+        for account in page.first {
+            engine::sync::server_search(account, "trip", None, &db.reader, db.store(), &mut |req| {
+                assert!(req.path().contains("maxResults=25&"));
+                calls.push((count, account));
+                Ok("{}".into())
+            })
+            .unwrap();
+        }
+        if count == 5 {
+            assert_eq!(db.reader.search_page(&[A], "trip", 25).unwrap().first, [A]);
+        }
+    }
+    assert_eq!(calls, [(0, A), (0, b), (4, A), (4, b)]);
+    let page = db.reader.search_page(&[A, b], "trip", 50).unwrap();
+    assert_eq!(page.rows.len(), 30);
+    assert!(!page.local_more && page.next.is_empty());
+}
+
+#[test]
+fn search_continuation_survives_restart_and_appends_without_duplicate_threads() {
+    let db = Db::new("continuation");
+    let query = "train AROUND 3 ticket";
+    let mut remote = |req: &Request| match req {
+        Request::MessagesList { page_token, .. } => {
+            let (range, next) = match page_token.as_deref() {
+                None => (0..25, Some("next/+")),
+                Some("next/+") => (25..50, Some("last")),
+                Some("last") => (49..52, None),
+                _ => return Err(ApiError::Permanent(400)),
+            };
+            let ids: Vec<_> = range.map(|i| json!({"id":i.to_string()})).collect();
+            Ok(json!({"messages":ids,"nextPageToken":next}).to_string())
+        }
+        Request::MessageGet { id } => {
+            Ok(gmail_message(id, id, 1000 - id.parse::<i64>().unwrap(), &[INBOX]).1.to_string())
+        }
+        _ => Err(ApiError::Permanent(400)),
+    };
+    assert_eq!(db.reader.search_page(&[A], query, 25).unwrap().first, [A]);
+    let mut token = None;
+    for count in [25, 50, 52] {
+        engine::sync::server_search(A, query, token, &db.reader, db.store(), &mut remote).unwrap();
+        let reader = Reader::open(&db.dir.join("mail.db")).unwrap();
+        let page = reader.search_page(&[A], query, count).unwrap();
+        assert_eq!(page.first, []);
+        assert_eq!(page.rows.len(), count);
+        assert!(page.rows.iter().enumerate().all(|(i, r)| r.subject == i.to_string()));
+        token = page.next.get(&A).cloned();
+        assert_eq!(token.is_some(), count < 52);
+        assert!(!page.local_more);
+    }
+    let first = db.reader.search_page(&[A], query, 25).unwrap();
+    assert!(first.local_more && first.next.is_empty());
+    db.store().clear_search_hits(A).unwrap();
+    assert_eq!(db.reader.search_page(&[A], query, 25).unwrap().first, [A]);
+}
+
+#[test]
+fn local_operators_match_gmail_fixture_before_and_after_server_merge() {
+    let db = Db::new("operator-parity");
+    let store = db.store();
+    let mut a =
+        meta("a", "Budget report", 1_000, &[INBOX, "UNREAD", "STARRED", "IMPORTANT", "Label_1", "CATEGORY_PERSONAL"]);
+    a.to = "bob@example.org".into();
+    a.cc = "sam@example.org".into();
+    a.bcc = "team@example.org".into();
+    a.list_id = "news.example.org".into();
+    a.delivered_to = "alias@example.org".into();
+    a.rfc822_id = "<id@example.org>".into();
+    a.size_estimate = 2048;
+    let mut b = meta("b", "Weekend", 3_000, &["SENT"]);
+    b.from = "pat@example.org".into();
+    b.size_estimate = 128;
+    store.set_setting("labels", r#"[["Label_1","Work"]]"#).unwrap();
+    store
+        .apply_sync(SyncBatch {
+            account: A,
+            changes: vec![HistoryChange::Added(a), HistoryChange::Added(b)],
+            cursor: None,
+        })
+        .unwrap();
+    let body = engine::body::into_row(
+        "a".into(),
+        None,
+        Some("revised schedule https://drive.google.com/file/1".into()),
+        vec![engine::model::AttachmentMeta {
+            part_id: "1".into(),
+            gm_att_id: "pdf".into(),
+            name: "agenda.pdf".into(),
+            mime: "application/pdf".into(),
+            size: 500,
+            content_id: None,
+        }],
+    )
     .unwrap();
-    assert_eq!((ids.as_slice(), units), (&["m9".to_owned()][..], 25));
-    let rows = db.reader.rows_for_messages(A, &ids).unwrap();
-    assert_eq!(rows.iter().map(|r| r.subject.as_str()).collect::<Vec<_>>(), ["budget report"]);
+    store.store_bodies(A, vec![body], 0).unwrap();
+    assert_eq!(db.reader.contact_suggestions(A, "Bo").unwrap(), ["bob@example.org"]);
+    for (id, subject, queries) in [
+        (
+            "a",
+            "Budget report",
+            &[
+                "from:ann",
+                "to:bob",
+                "cc:sam",
+                "bcc:team",
+                "list:news.example.org",
+                "deliveredto:alias",
+                "rfc822msgid:id@example.org",
+                "subject:budget",
+                "label:Work",
+                "in:inbox",
+                "is:unread",
+                "is:starred",
+                "is:important",
+                "has:attachment",
+                "has:drive",
+                "has:userlabels",
+                "filename:pdf",
+                "category:primary",
+                "before:2",
+                "older_than:1y in:inbox",
+                "larger:1k",
+                "size:500",
+                "\"revised schedule\"",
+                "(subject:budget OR subject:invoice) -from:pat",
+                "{is:important is:unread}",
+            ][..],
+        ),
+        ("b", "Weekend", &["after:2", "is:read", "has:nouserlabels", "smaller:1k", "in:sent"][..]),
+    ] {
+        for &q in queries {
+            let local = db.reader.search(&[A], q, 10).unwrap().unwrap();
+            assert_eq!(local.iter().map(|row| row.subject.as_str()).collect::<Vec<_>>(), [subject], "{q}");
+            let mut remote = |r: &Request| match r {
+                Request::MessagesList { filter: Some(Filter::Query(query)), .. } if query == q => {
+                    Ok(json!({"messages":[{"id":id}]}).to_string())
+                }
+                _ => Err(ApiError::Permanent(400)),
+            };
+            assert_eq!(engine::sync::server_search(A, q, None, &db.reader, store, &mut remote).unwrap(), (1, 5));
+            assert_eq!(db.reader.search(&[A], q, 10).unwrap().unwrap(), local, "{q}");
+        }
+    }
 }
 
 #[test]

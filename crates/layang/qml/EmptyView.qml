@@ -1,5 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Controls.impl as ControlsImpl
 import QtQuick.Shapes
 import org.kde.kirigami as Kirigami
 
@@ -10,7 +11,7 @@ Item {
     required property string query
     required property bool hasSnoozed
     signal showSnoozed()
-    signal searchGmail()
+    property string searchState: ""
 
     readonly property bool searching: query.trim().length > 0
     readonly property bool inbox: !searching && (folderId === "INBOX" || folderId === "~primary")
@@ -31,12 +32,6 @@ Item {
         text: qsTr("Show Snoozed")
         icon.name: "clock-symbolic"
         onTriggered: root.showSnoozed()
-    }
-    Kirigami.Action {
-        id: searchAction
-        text: qsTr("Search All Mail in Gmail")
-        icon.name: "search-symbolic"
-        onTriggered: root.searchGmail()
     }
 
     // The artwork is static until the parent reports a user-initiated ViewEmptied.
@@ -174,8 +169,28 @@ Item {
             }
         }
 
+        Kirigami.LoadingPlaceholder {
+            id: pending
+            visible: root.searching && root.searchState === "pending"
+            width: parent.width
+            determinate: false
+            text: qsTr("Searching Gmail…")
+        }
+        ControlsImpl.IconImage {
+            id: offlineIcon
+            anchors.horizontalCenter: parent.horizontalCenter
+            visible: root.searching && root.searchState === "offline"
+            name: "network-offline-symbolic"
+            sourceSize: Qt.size(width, height)
+            fillMode: Image.PreserveAspectFit
+            color: Kirigami.Theme.textColor
+            opacity: 0.75
+            width: 96
+            height: 96
+        }
         Kirigami.PlaceholderMessage {
             id: message
+            visible: !pending.visible
             // The celebration's headline is 20 px, larger than other placeholders' titles (mockup screen 33).
             readonly property Item headline: Array.from(children).find(child => child instanceof Kirigami.Heading) ?? null
             Binding {
@@ -185,25 +200,25 @@ Item {
                 value: 20
             }
             width: parent.width
-            type: root.inbox || root.searching ? Kirigami.PlaceholderMessage.Actionable : Kirigami.PlaceholderMessage.Informational
-            icon.name: root.inbox ? "" : root.searching ? "search-symbolic" : root.systemFolder ? "mail-folder-inbox-symbolic" : "tag-symbolic"
+            type: root.inbox ? Kirigami.PlaceholderMessage.Actionable : Kirigami.PlaceholderMessage.Informational
+            icon.name: root.inbox || offlineIcon.visible ? "" : root.searching ? "search-symbolic" : root.systemFolder ? "mail-folder-inbox-symbolic" : "tag-symbolic"
             icon.width: 96
             icon.height: 96
             text: {
                 if (root.searching)
-                    return qsTr("No results in downloaded mail")
+                    return root.searchState === "failed" ? qsTr("Could not search Gmail") : qsTr("No results")
                 if (root.inbox)
                     return root.headlines[Math.max(0, root.celebration)]
                 return root.systemFolder ? qsTr("No conversations in %1").arg(root.folderTitle) : qsTr("No conversations with this label")
             }
             explanation: {
                 if (root.searching)
-                    return qsTr("Gmail can also search mail that hasn't been downloaded to this computer.")
+                    return root.searchState === "offline" ? qsTr("Offline, Layang searches only the mail on this computer. It searches Gmail too when you're back online.") : ""
                 if (root.inbox || root.systemFolder)
                     return ""
                 return qsTr("Apply the %1 label to a conversation and it shows up here.").arg(root.folderTitle)
             }
-            helpfulAction: root.searching ? searchAction : root.inbox && root.hasSnoozed ? snoozedAction : null
+            helpfulAction: root.inbox && root.hasSnoozed ? snoozedAction : null
         }
     }
 }

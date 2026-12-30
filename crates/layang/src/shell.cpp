@@ -2,9 +2,11 @@
 #include "layang/src/gmail/desktop.cxxqt.h"
 
 #include <kaboutdata.h>
+#include <kstandardshortcut.h>
 #include <QApplication>
 #include <QBuffer>
 #include <QIcon>
+#include <QKeyEvent>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickWebEngineProfile>
@@ -17,6 +19,18 @@
 #include <QtWebEngineQuick/qtwebenginequickglobal.h>
 
 namespace {
+// WebEngine accepts ShortcutOverride for Find. Route the key before the focused item handles it.
+class MailFind final : public QObject {
+    bool eventFilter(QObject *window, QEvent *event) override {
+        if (event->type() != QEvent::KeyPress)
+            return false;
+        const auto *key = static_cast<QKeyEvent *>(event);
+        if (!KStandardShortcut::find().contains(QKeySequence(key->keyCombination())))
+            return false;
+        return QMetaObject::invokeMethod(window, "activateSearch");
+    }
+};
+
 // A mail body must not be able to load trackers, local files or another document.
 class MailOnly final : public QWebEngineUrlRequestInterceptor {
     void interceptRequest(QWebEngineUrlRequestInfo &info) override {
@@ -158,9 +172,13 @@ int runLayang() {
     profile.setUrlRequestInterceptor(&filter);
     profile.installUrlSchemeHandler("mail", &handler);
     QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty("findShortcut", KStandardShortcut::find().value(0).toString(QKeySequence::NativeText));
     engine.rootContext()->setContextProperty("layangLicenses", licenses);
     engine.rootContext()->setContextProperty("mailbox", &mailbox);
     engine.rootContext()->setContextProperty("mailProfile", &profile);
     engine.load(QUrl("qrc:/qml/Main.qml"));
-    return engine.rootObjects().isEmpty() ? 1 : app.exec();
+    if (engine.rootObjects().isEmpty()) return 1;
+    MailFind find;
+    engine.rootObjects().first()->installEventFilter(&find);
+    return app.exec();
 }
