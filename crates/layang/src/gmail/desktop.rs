@@ -690,8 +690,34 @@ impl Cache {
     }
 }
 
+/// Debug builds only: `LAYANG_FIXTURE` stands in for Gmail so screenshots never reach a real account.
+/// It sends the status a real sync would end in: `download` (first download, 1,240 of about 5,000),
+/// `quota`, `portal`, or anything else for a healthy sync. Refresh reloads the cached view.
+#[cfg(debug_assertions)]
+fn fixture_network(ui: &Ui, rx: &mpsc::Receiver<Network>, script: &str) {
+    match script {
+        "download" => {
+            status(ui, "downloading");
+            emit(ui, json!({"type":"progress", "done":1240, "total":5000}));
+        }
+        "quota" => status(ui, failure_state(ApiError::Quota)),
+        "portal" => status(ui, failure_state(ApiError::PortalMissing)),
+        _ => status(ui, "ok"),
+    }
+    while let Ok(event) = rx.recv() {
+        if matches!(event, Network::Refresh) {
+            let _ = ui.queue(|mail| mail.send(Command::Reload));
+        }
+    }
+}
+
 fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selection: &AtomicU64, view: &AtomicU64) {
     engine_heap::tag_thread();
+    #[cfg(debug_assertions)]
+    if let Ok(script) = std::env::var("LAYANG_FIXTURE") {
+        drop(session);
+        return fixture_network(ui, rx, &script);
+    }
     let mut next = Instant::now();
     let mut flush = None;
     let mut directory = true;
