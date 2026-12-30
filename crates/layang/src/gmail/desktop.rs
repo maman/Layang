@@ -47,7 +47,9 @@ mod ffi {
         #[qinvokable]
         fn change(self: &Mailbox, request: &QString);
         #[qinvokable]
-        fn search(self: &Mailbox, query: &QString, server: bool);
+        fn search(self: &Mailbox, query: &QString);
+        #[qinvokable]
+        fn suggest(self: &Mailbox, prefix: &QString);
         #[qinvokable]
         fn undo(self: &Mailbox, op: i64);
         #[qinvokable]
@@ -67,8 +69,10 @@ mod ffi {
 enum Command {
     Folder(String, i64, u64),
     Rename(AccountKey, String),
-    Search(String, bool, u64),
-    Results(AccountKey, Vec<String>, u64),
+    Search(String, u64),
+    Suggest(String),
+    Results(AccountKey, Option<ApiError>, u64),
+    Connectivity(AccountKey, bool),
     Page(u32),
     SelectAll,
     SelectionLabels(Vec<i64>, bool),
@@ -127,10 +131,13 @@ impl ffi::Mailbox {
     fn rename_account(&self, account: i64, name: &QString) {
         self.send(Command::Rename(AccountKey(account), name.to_string()));
     }
-    fn search(&self, query: &QString, server: bool) {
+    fn search(&self, query: &QString) {
         self.selection.fetch_add(1, Ordering::Relaxed);
         let view = self.view.fetch_add(1, Ordering::Relaxed) + 1;
-        self.send(Command::Search(query.to_string(), server, view));
+        self.send(Command::Search(query.to_string(), view));
+    }
+    fn suggest(&self, prefix: &QString) {
+        self.send(Command::Suggest(prefix.to_string()));
     }
     fn page(&self, offset: u32) {
         self.send(Command::Page(offset));
@@ -319,7 +326,8 @@ fn serve(
         label: String::new(),
         view: 0,
         matches: Vec::new(),
-        server_ids: BTreeMap::new(),
+        searches: BTreeMap::new(),
+        offline: std::collections::BTreeSet::new(),
         names: std::collections::BTreeMap::new(),
         scope: None,
         accounts: Vec::new(),
@@ -432,7 +440,8 @@ struct Cache {
     label: String,
     view: u64,
     matches: Vec<ThreadRow>,
-    server_ids: BTreeMap<AccountKey, Vec<String>>,
+    searches: BTreeMap<AccountKey, &'static str>,
+    offline: std::collections::BTreeSet<AccountKey>,
     names: std::collections::BTreeMap<AccountKey, Vec<(String, String)>>,
     scope: Option<AccountKey>,
     accounts: Vec<AccountKey>,
@@ -507,7 +516,8 @@ impl Cache {
         }
         self.store.remove_account(key)?;
         self.undo.ops.clear();
-        self.server_ids.remove(&key);
+        self.searches.remove(&key);
+        self.offline.remove(&key);
         if self.scope == Some(key) {
             self.scope = None;
         }
@@ -566,26 +576,64 @@ impl Cache {
                 self.scope = (account != 0).then_some(AccountKey(account));
                 self.view = view;
                 self.label = label;
-                self.server_ids.clear();
+                self.searches.clear();
                 self.matches.clear();
             }
-            Command::Search(query, server, view) => {
+            Command::Suggest(prefix) => {
+                let mut addresses = std::collections::BTreeSet::new();
+                for &key in &self.accounts {
+                    addresses.extend(self.reader.contact_suggestions(key, &prefix)?);
+                }
+                let items: Vec<_> = addresses.into_iter().take(8).collect();
+                emit_view(ui, self.view, json!({"type":"suggestions","prefix":prefix,"items":items}));
+                return Ok(());
+            }
+            Command::Search(query, view) => {
                 self.view = view;
                 self.label = format!("~search:{query}");
-                self.server_ids.clear();
-                if server {
-                    for key in &self.accounts {
-                        if let Some((tx, _)) = self.workers.get(key) {
-                            let _ = tx.send(Network::Search(query.clone(), view));
-                        }
+                self.searches.clear();
+                for &key in &self.accounts {
+                    let available = self.workers.contains_key(&key) && !self.offline.contains(&key);
+                    self.searches.insert(key, if available { "pending" } else { "offline" });
+                }
+                self.search_page(ui, &query)?;
+                for (key, state) in &self.searches {
+                    if *state == "pending"
+                        && let Some((tx, _)) = self.workers.get(key)
+                    {
+                        let _ = tx.send(Network::Search(query.clone(), view));
                     }
                 }
+                return Ok(());
             }
-            Command::Results(key, ids, view) => {
+            Command::Results(key, error, view) => {
                 if self.view != view || !self.accounts.contains(&key) {
                     return Ok(());
                 }
-                self.server_ids.insert(key, ids);
+                if let Some(error) = error {
+                    self.searches.insert(key, if error == ApiError::Transient { "offline" } else { "failed" });
+                } else {
+                    self.searches.remove(&key);
+                }
+                if let Some(query) = self.label.strip_prefix("~search:").map(str::to_owned) {
+                    return self.search_page(ui, &query);
+                }
+            }
+            Command::Connectivity(key, online) => {
+                if !online {
+                    self.offline.insert(key);
+                    return Ok(());
+                }
+                self.offline.remove(&key);
+                if self.searches.get(&key) == Some(&"offline")
+                    && let Some(query) = self.label.strip_prefix("~search:").map(str::to_owned)
+                    && let Some((tx, _)) = self.workers.get(&key)
+                {
+                    self.searches.insert(key, "pending");
+                    let _ = tx.send(Network::Search(query.clone(), self.view));
+                    return self.search_page(ui, &query);
+                }
+                return Ok(());
             }
             Command::Reload => (),
             Command::SignIn { expected, sub, email, token, reply } => {
@@ -826,19 +874,21 @@ impl Cache {
                 "localName":name,"labels":labels,"aliases":aliases}));
         }
         emit_view(ui, self.view, json!({"type":"folders","accounts":directory}));
-        let count = if let Some(query) = self.label.strip_prefix("~search:") {
-            self.matches = self.reader.search(&self.accounts, query, 500)?.unwrap_or_default();
-            let mut seen: std::collections::BTreeSet<_> = self.matches.iter().map(|row| row.thread).collect();
-            for (&account, ids) in &self.server_ids {
-                let server = self.reader.rows_for_messages(account, ids)?;
-                self.matches.extend(server.into_iter().filter(|row| seen.insert(row.thread)));
-            }
-            self.matches.sort_by_key(|row| std::cmp::Reverse((row.time, row.thread)));
-            json!(self.matches.len())
-        } else {
-            json!(total)
-        };
-        emit_view(ui, self.view, json!({"type":"folder","label":self.label,"count":count}));
+        if let Some(query) = self.label.strip_prefix("~search:").map(str::to_owned) {
+            return self.search_page(ui, &query);
+        }
+        emit_view(ui, self.view, json!({"type":"folder","label":self.label,"count":total}));
+        Ok(())
+    }
+
+    fn search_page(&mut self, ui: &Ui, query: &str) -> engine::store::Result<()> {
+        self.matches = self.reader.search(&self.accounts, query, 500)?.unwrap_or_default();
+        let state = ["pending", "offline", "failed"].into_iter().find(|s| self.searches.values().any(|v| v == s));
+        emit_view(
+            ui,
+            self.view,
+            json!({"type":"folder","label":self.label,"count":self.matches.len(),"searchState":state}),
+        );
         Ok(())
     }
 }
@@ -869,22 +919,14 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
                 if !current() {
                     continue;
                 }
-                let result = sync::server_search(
-                    account,
-                    &query,
-                    64,
-                    |id| session.reader.has_message(account, id).unwrap_or(false),
-                    &mut |req| if current() { session.gmail.fetch(req) } else { Err(ApiError::Transient) },
-                    &mut |batch| session.store.apply_sync(batch),
-                );
+                let result = sync::server_search(account, &query, 64, &session.reader, &session.store, &mut |req| {
+                    if current() { session.gmail.fetch(req) } else { Err(ApiError::Transient) }
+                });
                 if !current() {
                     continue;
                 }
-                if let Ok((ids, _)) = result {
-                    let _ = ui.queue(move |mail| mail.send(Command::Results(account, ids, generation)));
-                } else if session.gmail.failure.is_none() {
-                    emit_view(ui, generation, json!({"type":"error","text":"Could not search Gmail."}));
-                }
+                let error = result.err().map(|_| session.gmail.failure.unwrap_or(ApiError::Permanent(500)));
+                let _ = ui.queue(move |mail| mail.send(Command::Results(account, error, generation)));
                 false
             }
             Ok(Network::Flush) => {
@@ -919,6 +961,7 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
                 }
                 if session.gmail.failure.is_none() {
                     status(ui, account, if ok { "ok" } else { "offline" });
+                    let _ = ui.queue(move |mail| mail.send(Command::Connectivity(account, ok)));
                 }
                 next = Instant::now() + Duration::from_secs(if ok { 15 } else { 60 });
                 changed || manual || before != session.reader.history_cursor(account).ok()
@@ -926,6 +969,9 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
         };
         if let Some(error) = session.gmail.failure {
             status(ui, account, failure_state(error));
+            if error == ApiError::Transient {
+                let _ = ui.queue(move |mail| mail.send(Command::Connectivity(account, false)));
+            }
         }
         if reload {
             let _ = ui.queue(|mail| mail.send(Command::Reload));

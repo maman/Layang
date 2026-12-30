@@ -1,16 +1,18 @@
 //! Prototype measurements: `probe heap`, `probe ammonia [FILE...]`, `probe store [MESSAGES]`.
-//! With no argument it runs all three.
+//! With no argument it runs all three. Run `probe search [MESSAGES]` separately.
 
+use std::fmt::Write;
+use std::hash::{DefaultHasher, Hasher};
 use std::hint::black_box;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use engine::model::{
-    AccountKey, CATEGORY_PERSONAL, HistoryChange, HistoryId, INBOX, Intent, Labels, MessageMeta, SyncBatch, UNREAD,
-    View,
+    AccountKey, AttachmentMeta, CATEGORY_PERSONAL, HistoryChange, HistoryId, INBOX, Intent, Labels, MessageMeta,
+    STARRED, SyncBatch, UNREAD, View,
 };
 use engine::store::{Reader, Store};
 use layang::engine_heap::{self, EngineAlloc, in_engine, live_bytes, owns, peak_bytes, reset_peak};
@@ -23,9 +25,13 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("heap") => heap(),
         Some("ammonia") => ammonia(&args[1..]),
-        Some("store") => store(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(100_000)),
-        None => heap().and_then(|()| ammonia(&[])).and_then(|()| store(100_000)),
-        Some(other) => Err(format!("unknown probe {other:?}; use heap, ammonia, or store")),
+        Some("store") => with_database(store_run, args.get(1).and_then(|n| n.parse().ok()).unwrap_or(100_000)),
+        Some("search") => match args.get(1).map_or(Ok(100_000), |n| n.parse()) {
+            Ok(messages @ 1..) => with_database(search_run, messages),
+            _ => Err("expected a positive message count".into()),
+        },
+        None => heap().and_then(|()| ammonia(&[])).and_then(|()| with_database(store_run, 100_000)),
+        Some(other) => Err(format!("unknown probe {other:?}; use heap, ammonia, store, or search")),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -186,18 +192,18 @@ fn synthetic_newsletter(bytes: usize) -> String {
     html
 }
 
-/// Store speed and engine memory on a synthetic mailbox.
-fn store(messages: usize) -> Result<(), String> {
-    println!("== store with {messages} messages ==");
+fn with_database(run: fn(&Path, usize) -> Result<(), String>, messages: usize) -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!("layang-probe-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("mail.db");
-    let result = store_run(&path, messages);
+    let result = run(&path, messages);
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
 
-fn store_run(path: &std::path::Path, messages: usize) -> Result<(), String> {
+/// Store speed and engine memory on a synthetic mailbox.
+fn store_run(path: &Path, messages: usize) -> Result<(), String> {
+    println!("== store with {messages} messages ==");
     let e = |e: engine::store::StoreError| e.to_string();
     let (store, events) = Store::open(path, engine_heap::tag_thread).map_err(e)?;
     let accounts = [AccountKey(1), AccountKey(2)];
@@ -210,7 +216,7 @@ fn store_run(path: &std::path::Path, messages: usize) -> Result<(), String> {
     let mut batch = Vec::with_capacity(100);
     for i in 0..messages {
         // Built tagged, as the sync thread would; the store thread frees it.
-        in_engine(|| batch.push(HistoryChange::Added(synthetic_message(i))));
+        in_engine(|| batch.push(HistoryChange::Added(Box::new(synthetic_message(i)))));
         if batch.len() == 100 || i + 1 == messages {
             // 4 of 5 messages go to account 1.
             let account = if (i / 100) % 5 == 4 { accounts[1] } else { accounts[0] };
@@ -329,6 +335,11 @@ fn synthetic_message(i: usize) -> MessageMeta {
         from: format!("Sender {} <sender{}@example.com>", thread % 997, thread % 997),
         to: String::new(),
         cc: String::new(),
+        bcc: String::new(),
+        list_id: String::new(),
+        delivered_to: String::new(),
+        rfc822_id: format!("mail{i}@example.com"),
+        size_estimate: 4096,
         mailing_list: false,
         failed_sender_domain: None,
         subject: format!("Subject line for conversation number {thread}"),
@@ -336,4 +347,257 @@ fn synthetic_message(i: usize) -> MessageMeta {
             .to_owned(),
         labels,
     }
+}
+
+fn search_run(path: &Path, messages: usize) -> Result<(), String> {
+    println!("== local search across two accounts, {messages} messages ==");
+    // Roll the corpus and the absolute date queries together so relative dates stay meaningful.
+    let (now, midpoint): (i64, String) = rusqlite::Connection::open_in_memory()
+        .and_then(|db| {
+            db.query_row("SELECT unixepoch() * 1000, date('now', '-180 days')", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        })
+        .map_err(|e| e.to_string())?;
+    let accounts = [AccountKey(1), AccountKey(2)];
+    let start = Instant::now();
+    reset_peak();
+    let (store, events) = in_engine(|| Store::open(path, engine_heap::tag_thread)).map_err(|e| e.to_string())?;
+    let reader = in_engine(|| Reader::open(path)).map_err(|e| e.to_string())?;
+    in_engine(|| -> Result<(), String> {
+        let err = |e: engine::store::StoreError| e.to_string();
+        for (account, key) in accounts.into_iter().zip(["labels", "2:labels"]) {
+            store.add_account(account).map_err(err)?;
+            // As in Gmail's directory refresh: account-scoped [id, display name] pairs.
+            store
+                .set_setting(key, r#"[["Label_1","Finance"],["Label_2","Travel"],["Label_3","Work"]]"#)
+                .map_err(err)?;
+        }
+        for first in (0..messages).step_by(100) {
+            let account = accounts[usize::from(first / 100 % 5 == 4)];
+            let end = (first + 100).min(messages);
+            let mut changes = Vec::with_capacity(end - first);
+            let mut bodies = Vec::new();
+            let mut snooze = Vec::new();
+            for i in first..end {
+                let age = (messages - i) as u128 * 31_536_000_000 / messages as u128;
+                let (m, body, later) = search_message(i, now - i64::try_from(age).map_err(|e| e.to_string())?)?;
+                if let Some(body) = body {
+                    bodies.push(body);
+                }
+                if later {
+                    snooze.push(m.gm_thread_id.clone());
+                }
+                changes.push(HistoryChange::Added(Box::new(m)));
+            }
+            store.apply_sync(SyncBatch { account, changes, cursor: Some(HistoryId(end as u64)) }).map_err(err)?;
+            if !bodies.is_empty() {
+                store.store_bodies(account, bodies, now).map_err(err)?;
+            }
+            for id in snooze {
+                let thread = reader.thread_key(account, &id).map_err(err)?.ok_or("missing snooze target")?;
+                store.intent(account, thread, Intent::Snooze { wake_ts: now + 86_400_000 }, now).map_err(err)?;
+            }
+            while events.try_recv().is_ok() {}
+        }
+        for account in accounts {
+            store.mark_complete(account).map_err(err)?;
+        }
+        Ok(())
+    })?;
+    println!(
+        "  sync in batches of 100: {:.1} s; engine Rust peak {:.2} MiB",
+        start.elapsed().as_secs_f64(),
+        mb(peak_bytes())
+    );
+    measure_search(&reader, &accounts, &midpoint)
+}
+
+/// Draw message attributes independently of arrival order and account batch boundaries.
+fn search_message(i: usize, time: i64) -> Result<(MessageMeta, Option<engine::model::BodyRow>, bool), String> {
+    let mut m = synthetic_message(i);
+    m.internal_ts = time;
+    m.labels.retain(|label| !label.starts_with("Label_"));
+    let mut hash = DefaultHasher::new();
+    hash.write(m.gm_thread_id.as_bytes());
+    let topic = match hash.finish() % 8 {
+        0 => "Quarterly budget",
+        1 => "Flight confirmation",
+        2 => "Weekly update",
+        3 => "Invoice",
+        4 => "Project review",
+        5 => "Team meeting",
+        6 => "Order receipt",
+        _ => "Calendar invitation",
+    };
+    m.subject = format!("{topic} #{}", m.gm_thread_id);
+    hash.write_usize(i);
+    let bits = hash.finish();
+    match bits % 10 {
+        0 => {
+            m.labels.insert("Label_1".into());
+        }
+        1 => {
+            m.labels.insert("Label_2".into());
+        }
+        2..=4 => {
+            m.labels.insert("Label_3".into());
+        }
+        _ => {}
+    }
+    if (bits >> 4).is_multiple_of(20) {
+        m.labels.insert(STARRED.into());
+    }
+    if (bits >> 10).is_multiple_of(6) {
+        m.labels.insert("IMPORTANT".into());
+    }
+    m.delivered_to = if (bits >> 14).is_multiple_of(8) { "orders@example.org" } else { "alex@example.org" }.into();
+    m.to.clone_from(&m.delivered_to);
+    if (bits >> 17).is_multiple_of(5) {
+        m.cc = "team@example.org".into();
+    }
+    if (bits >> 21).is_multiple_of(50) {
+        m.bcc = "archive@example.org".into();
+    }
+    if (bits >> 28).is_multiple_of(9) {
+        m.mailing_list = true;
+        m.list_id = "updates.example.org".into();
+    }
+    let later = m.labels.contains(INBOX) && (bits >> 33).is_multiple_of(100);
+    m.size_estimate = 1500 + i64::try_from(bits % 49_000).map_err(|e| e.to_string())?;
+    m.snippet = format!("Here are the details for {topic}. Please get back to us by Friday.");
+    let body = if (bits >> 41).is_multiple_of(4) {
+        let mut text = format!("{}\nSee the revised schedule for reference {i}.", m.snippet);
+        if (bits >> 44).is_multiple_of(10) {
+            let _ = write!(text, "\nhttps://drive.google.com/file/d/{i}/view");
+        }
+        let mut parts = Vec::new();
+        if (bits >> 50).is_multiple_of(3) {
+            let size = 32_000 + i64::try_from(bits % 3_000_000).map_err(|e| e.to_string())?;
+            m.size_estimate += size * 4 / 3;
+            parts.push(AttachmentMeta {
+                part_id: "1.2".into(),
+                gm_att_id: format!("file{i}"),
+                name: format!("schedule-{i}.pdf"),
+                mime: "application/pdf".into(),
+                size,
+                content_id: None,
+            });
+        }
+        Some(engine::body::into_row(m.gm_id.clone(), None, Some(text), parts).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    Ok((m, body, later))
+}
+
+fn measure_search(reader: &Reader, accounts: &[AccountKey], midpoint: &str) -> Result<(), String> {
+    const LIMIT: usize = 50;
+    const RUNS: usize = 20;
+    const TARGET: Duration = Duration::from_millis(20);
+    let queries = [
+        "from:sender37@example.com",
+        "from:example.com",
+        "to:alex@example.org",
+        "cc:team",
+        "bcc:archive",
+        "subject:invoice",
+        "label:Work",
+        "in:inbox",
+        "is:unread",
+        "is:read",
+        "is:starred",
+        "is:important",
+        "is:snoozed",
+        "has:attachment",
+        "has:drive",
+        "has:userlabels",
+        "has:nouserlabels",
+        "filename:pdf",
+        "category:promotions",
+        "list:updates.example.org",
+        "deliveredto:orders@example.org",
+        &format!("after:{midpoint}"),
+        &format!("before:{midpoint}"),
+        "older_than:3m",
+        "newer_than:7d",
+        "larger:1M",
+        "smaller:20K",
+        "size:500000",
+        "rfc822msgid:mail0@example.com",
+        "\"revised schedule\"",
+        "-is:unread",
+        "subject:invoice OR subject:receipt",
+        "{is:starred is:important}",
+        "(subject:invoice OR subject:receipt) -has:attachment",
+        "in:inbox is:unread subject:\"quarterly budget\"",
+        "label:Work has:attachment newer_than:3m",
+        "from:sender37 has:attachment",
+        "subject:nonexistent",
+    ];
+    let mut samples = vec![(0, [Duration::ZERO; RUNS]); queries.len()];
+    println!("  {RUNS} interleaved rounds, limit {LIMIT}, including first calls");
+    reset_peak();
+    for round in 0..RUNS {
+        for (query, (rows, times)) in queries.iter().zip(&mut samples) {
+            let start = Instant::now();
+            let result = in_engine(|| reader.search(accounts, query, LIMIT));
+            times[round] = start.elapsed();
+            *rows = result.map_err(|e| format!("{query}: {e}"))?.ok_or_else(|| format!("not local: {query}"))?.len();
+        }
+    }
+    let (sqlite, high) = layang::sqlite_memory();
+    println!(
+        "  engine Rust live/peak {:.2}/{:.2} MiB; SQLite live/process peak {:.2}/{:.2} MiB",
+        mb(live_bytes()),
+        mb(peak_bytes()),
+        mb(sqlite),
+        mb(high)
+    );
+    println!(
+        "  Raw query plans: SCAN without an index is flagged; FTS virtual M (MATCH), json_each and transient results are not."
+    );
+    let mut all = Vec::with_capacity(queries.len() * RUNS);
+    let mut failures = 0;
+    for (query, (rows, mut times)) in queries.iter().zip(samples) {
+        all.extend_from_slice(&times);
+        let latency = p95(&mut times);
+        let plan = reader.search_plan(accounts, query, LIMIT).map_err(|e| format!("{query}: {e}"))?;
+        let scan = unindexed_scan(&plan);
+        let failed = latency > TARGET || scan;
+        failures += usize::from(failed);
+        println!(
+            "  [{}] {query}: p95 {:.3} ms, rows={rows}, unindexed={scan}\n    {}",
+            if failed { "FAIL" } else { "ok" },
+            ms(latency),
+            plan.join("\n    ")
+        );
+    }
+    let aggregate = p95(&mut all);
+    println!("  aggregate p95 {:.3} ms ({} calls); {failures} failing cases", ms(aggregate), all.len());
+    check(failures == 0 && aggregate <= TARGET, "p95 ≤20 ms and no unindexed persistent scans")
+}
+
+fn p95(times: &mut [Duration]) -> Duration {
+    times.sort_unstable();
+    times[(times.len() * 95).div_ceil(100) - 1]
+}
+
+fn unindexed_scan(plan: &[String]) -> bool {
+    plan.iter().any(|line| {
+        let Some(scan) = line.trim().strip_prefix("SCAN ") else { return false };
+        if let Some((table, index)) = scan.split_once(" VIRTUAL TABLE INDEX ") {
+            // json_each can appear under an alias; 1 and 3 bind JSON and optionally a root path.
+            // FTS5 can also constrain rowid alongside MATCH (e.g. 0:=M8).
+            return table != "json_each" && !matches!(index, "1:" | "3:") && !index.contains('M');
+        }
+        // SQLite names CTEs when materializing them but can show only their SQL aliases on SCAN.
+        !scan.contains(" USING ")
+            && !scan.contains("CONSTANT ROW")
+            && !scan.starts_with("(subquery-")
+            && !plan.iter().any(|step| {
+                let cte = step.strip_prefix("CO-ROUTINE ").or_else(|| step.strip_prefix("MATERIALIZE "));
+                cte.is_some_and(|name| {
+                    name == scan || (scan == "a" && name == "accounts") || (scan == "l" && name.starts_with("label"))
+                })
+            })
+    })
 }

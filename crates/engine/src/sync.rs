@@ -147,8 +147,8 @@ pub enum Request {
 /// Base of every Gmail API path.
 pub const GMAIL_BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me/";
 
-const METADATA: &str = "format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=List-Id&metadataHeaders=Authentication-Results";
-const MESSAGE_FIELDS: &str = "id,threadId,labelIds,snippet,internalDate,payload/headers";
+const METADATA: &str = "format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Bcc&metadataHeaders=List-Id&metadataHeaders=Delivered-To&metadataHeaders=Message-ID&metadataHeaders=Authentication-Results";
+const MESSAGE_FIELDS: &str = "id,threadId,labelIds,snippet,internalDate,sizeEstimate,payload/headers";
 
 fn page(token: Option<&String>) -> String {
     token.map_or_else(String::new, |t| format!("&pageToken={}", crate::oauth::encode(t)))
@@ -191,7 +191,8 @@ impl Request {
             ),
             Request::ThreadGet { id } => format!("threads/{id}?{METADATA}&fields=messages({MESSAGE_FIELDS})"),
             Request::MessagesList { filter, page_token } => format!(
-                "messages?includeSpamTrash=true&maxResults=500&fields=messages(id),nextPageToken{}{}",
+                "messages?includeSpamTrash={}&maxResults=500&fields=messages(id),nextPageToken{}{}",
+                !matches!(filter, Some(Filter::Query(q)) if !crate::search::include_spam_trash(q)),
                 filter.as_ref().map_or_else(String::new, |f| format!("&{}", f.param())),
                 page(page_token.as_ref())
             ),
@@ -281,6 +282,8 @@ struct GmailMessage {
     #[serde(default)]
     snippet: String,
     internal_date: String,
+    #[serde(default)]
+    size_estimate: i64,
     #[serde(default)]
     payload: Payload,
 }
@@ -422,6 +425,11 @@ fn meta(m: GmailMessage) -> Result<MessageMeta, SyncError> {
         from: header("From"),
         to: header("To"),
         cc: header("Cc"),
+        bcc: header("Bcc"),
+        list_id: header("List-Id"),
+        delivered_to: header("Delivered-To"),
+        rfc822_id: header("Message-ID"),
+        size_estimate: m.size_estimate,
         mailing_list: !header("List-Id").is_empty(),
         subject: header("Subject"),
         gm_id: m.id,
@@ -464,7 +472,7 @@ pub fn bootstrap(
         };
         let thread: GmailThread = decode(&body)?;
         for m in thread.messages {
-            changes.push(HistoryChange::Added(meta(m)?));
+            changes.push(HistoryChange::Added(Box::new(meta(m)?)));
         }
         let done = index + 1;
         if done < total && (done == 1 || done % 5 == 0 || changes.len() >= 100) {
@@ -510,7 +518,7 @@ pub fn incremental(
                 let req = Request::MessageGet { id: id.clone() };
                 units += req.cost();
                 match fetch(&req) {
-                    Ok(body) => changes.push(HistoryChange::Added(parse_message(&body)?)),
+                    Ok(body) => changes.push(HistoryChange::Added(Box::new(parse_message(&body)?))),
                     // Deleted since the record was written; a later record says so too.
                     Err(ApiError::NotFound) => {}
                     Err(e) => return Err(SyncError::Api(e)),
@@ -658,7 +666,7 @@ pub fn resync(
     }
     for id in inbox.iter().filter(|id| !local.contains_key(*id)) {
         match get(fetch, &mut units, &Request::MessageGet { id: id.clone() }) {
-            Ok(body) => changes.push(HistoryChange::Added(parse_message(&body)?)),
+            Ok(body) => changes.push(HistoryChange::Added(Box::new(parse_message(&body)?))),
             Err(SyncError::Api(ApiError::NotFound)) => {}
             Err(e) => return Err(e),
         }
@@ -734,7 +742,7 @@ pub fn backfill_step(
         };
         let thread: GmailThread = decode(&body)?;
         for m in thread.messages {
-            changes.push(HistoryChange::Added(meta(m)?));
+            changes.push(HistoryChange::Added(Box::new(meta(m)?)));
         }
     }
     emit(SyncBatch { account, changes, cursor: None }).map_err(SyncError::Store)?;
@@ -772,30 +780,45 @@ pub fn fetch_body(
     body::into_row(parts.gm_id, html.as_deref(), text, parts.attachments).map_err(|e| SyncError::Decode(e.to_string()))
 }
 
-/// Runs a search on Gmail (one page, streaming in the app) and adds the first `max` matches the
-/// cache lacks, with metadata. Returns the matching ids and the units spent.
+/// Commit the metadata and the Gmail-only matches before notifying a reader. A failed
+/// request leaves the previous hit set available offline. Return counts, never UI rows.
 pub fn server_search(
     account: AccountKey,
     query: &str,
     max: usize,
-    is_known: impl Fn(&str) -> bool,
+    reader: &crate::store::Reader,
+    store: &crate::store::Store,
     fetch: &mut impl FnMut(&Request) -> Result<String, ApiError>,
-    emit: &mut impl FnMut(SyncBatch) -> Result<(), StoreError>,
-) -> Result<(Vec<String>, u32), SyncError> {
+) -> Result<(usize, u32), SyncError> {
     let mut units = 0;
-    let req = Request::MessagesList { filter: Some(Filter::Query(query.to_owned())), page_token: None };
+    let query = crate::search::normalize(query);
+    let req = Request::MessagesList { filter: Some(Filter::Query(query.clone())), page_token: None };
     let page: IdPage = decode(&get(fetch, &mut units, &req)?)?;
-    let ids: Vec<String> = page.messages.into_iter().take(max).map(|m| m.id).collect();
+    let mut ids = Vec::new();
     let mut changes = Vec::new();
-    for id in ids.iter().filter(|id| !is_known(id)) {
+    for ThreadRef { id } in page.messages {
+        if reader.has_message(account, &id).map_err(SyncError::Store)? {
+            ids.push(id);
+            continue;
+        }
+        if changes.len() >= max {
+            continue;
+        }
         match get(fetch, &mut units, &Request::MessageGet { id: id.clone() }) {
-            Ok(body) => changes.push(HistoryChange::Added(parse_message(&body)?)),
+            Ok(body) => {
+                changes.push(HistoryChange::Added(Box::new(parse_message(&body)?)));
+                ids.push(id);
+            }
             Err(SyncError::Api(ApiError::NotFound)) => {}
             Err(e) => return Err(e),
         }
     }
-    emit(SyncBatch { account, changes, cursor: None }).map_err(SyncError::Store)?;
-    Ok((ids, units))
+    if !changes.is_empty() {
+        store.apply_sync(SyncBatch { account, changes, cursor: None }).map_err(SyncError::Store)?;
+    }
+    let n = ids.len();
+    store.search_hits(account, query, ids).map_err(SyncError::Store)?;
+    Ok((n, units))
 }
 
 /// What a sync run does.

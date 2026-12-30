@@ -132,7 +132,7 @@ pub enum Cause {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistoryChange {
     /// A new message with its metadata, fetched after the record arrived.
-    Added(MessageMeta),
+    Added(Box<MessageMeta>),
     Deleted {
         gm_id: String,
     },
@@ -239,6 +239,11 @@ pub struct MessageMeta {
     pub from: String,
     pub to: String,
     pub cc: String,
+    pub bcc: String,
+    pub list_id: String,
+    pub delivered_to: String,
+    pub rfc822_id: String,
+    pub size_estimate: i64,
     pub mailing_list: bool,
     pub failed_sender_domain: Option<String>,
     pub subject: String,

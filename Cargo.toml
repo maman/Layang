@@ -16,7 +16,7 @@ ece = { version = "2.4", default-features = false, features = ["backend-openssl"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 mimalloc = { version = "0.1.52", default-features = false, features = ["extended"] }
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.37", features = ["bundled", "functions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"

@@ -91,8 +91,9 @@ Kirigami.ApplicationWindow {
         mailbox.folder(label, scope)
         threads.forceActiveFocus()
     }
-    function searchFor(text, remote) {
-        if (!remote && text === query) return
+    function searchFor(text) {
+        suggestions.close()
+        if (text === query) return
         if (!text) {
             navigate(folderId)
             return
@@ -100,7 +101,7 @@ Kirigami.ApplicationWindow {
         deselect()
         query = text
         threads.reset(0, true)
-        mailbox.search(text, remote)
+        mailbox.search(text)
     }
     function activateSearch() {
         if (sidebar.modal) sidebar.close()
@@ -261,7 +262,16 @@ Kirigami.ApplicationWindow {
                 window.setFolders(e.accounts)
                 break
             case "folder":
-                if (e.label === window.viewId) threads.reset(e.count, false)
+                if (e.label === window.viewId) {
+                    empty.searchState = e.searchState ?? ""
+                    threads.reset(e.count, false)
+                }
+                break
+            case "suggestions":
+                if (search.activeFocus && search.text.trim() !== window.query && search.prefix === e.prefix && e.items.length) {
+                    suggestions.items = e.items
+                    suggestions.open()
+                }
                 break
             case "page":
                 if (e.label === window.viewId) {
@@ -505,7 +515,35 @@ Kirigami.ApplicationWindow {
                 Layout.margins: 10
                 visible: !threads.multi && (window.wideScreen || window.searching || !!window.query)
                 placeholderText: qsTr("Search mail")
-                onAccepted: window.searchFor(text.trim(), false)
+                readonly property string prefix: text.match(/(?:^|\s)(?:from|to):([^\s"]+)$/i)?.[1] ?? ""
+                autoAccept: !prefix
+                delaySearch: true
+                onPrefixChanged: {
+                    suggestions.close()
+                    if (prefix && activeFocus) mailbox.suggest(prefix)
+                }
+                onAccepted: window.searchFor(text.trim())
+                QQC.Popup {
+                    id: suggestions
+                    property var items: []
+                    y: search.height
+                    width: search.width
+                    padding: 4
+                    contentItem: Column {
+                        Repeater {
+                            model: suggestions.items
+                            QQC.ItemDelegate {
+                                required property string modelData
+                                width: parent.width
+                                text: modelData
+                                onClicked: {
+                                    search.text = search.text.slice(0, -search.prefix.length) + modelData
+                                    window.searchFor(search.text.trim())
+                                }
+                            }
+                        }
+                    }
+                }
                 QQC.Label {
                     anchors.verticalCenter: parent.verticalCenter
                     anchors.right: parent.right
@@ -563,7 +601,6 @@ Kirigami.ApplicationWindow {
                     hasSnoozed: window.accounts.some(a => (!window.scope || a.key === window.scope)
                         && a.labels.some(f => f.id === "~snoozed" && f.total > 0))
                     onShowSnoozed: window.navigate("~snoozed")
-                    onSearchGmail: window.searchFor(window.query, true)
                 }
                 QQC.RoundButton {
                     visible: !window.wideScreen && !threads.multi

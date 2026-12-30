@@ -10,6 +10,7 @@ use std::thread::{self, JoinHandle};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
 mod drafts;
+mod index;
 pub use drafts::{DraftTransfer, DraftWrite};
 
 use crate::model::{
@@ -59,8 +60,6 @@ CREATE TABLE IF NOT EXISTS body(msg_key INTEGER PRIMARY KEY, html BLOB, text BLO
 CREATE TABLE IF NOT EXISTS attachment(msg_key INT, part_id TEXT, gm_att_id TEXT, name TEXT, mime TEXT,
   size INT, content_id TEXT, PRIMARY KEY (msg_key, part_id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS setting(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
-CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(subject, people, body, content='', contentless_delete=1,
-  tokenize='unicode61 remove_diacritics 2');
 ";
 
 const CATEGORIES: [(&str, &str); 4] = [
@@ -151,6 +150,8 @@ enum StoreMsg {
     RemoveAccount { account: AccountKey, reply: Reply<()> },
     RenameAccount { account: AccountKey, name: String, reply: Reply<()> },
     Sync { batch: SyncBatch, reply: Reply<()> },
+    SearchHits { account: AccountKey, query: String, ids: Vec<String>, reply: Reply<()> },
+    ClearSearch { account: AccountKey, reply: Reply<()> },
     Intent { account: AccountKey, thread: ThreadKey, intent: Intent, now: i64, reply: Reply<Option<OpId>> },
     Undo { op_id: OpId, reply: Reply<Option<OpId>> },
     Transfer { draft: DraftTransfer, reply: Reply<OpId> },
@@ -202,6 +203,7 @@ impl Store {
             conn.execute_batch("ALTER TABLE message ADD COLUMN failed_sender_domain TEXT")?;
         }
         backfill_virtual_labels(&mut conn)?;
+        index::initialize(&mut conn)?;
         conn.execute(
             "UPDATE pending_op SET state=?1, attempts=attempts+1 WHERE thread_key IS NULL AND state=?2",
             params![QUEUED, IN_FLIGHT],
@@ -213,8 +215,22 @@ impl Store {
             .spawn(move || {
                 on_thread_start();
                 let mut writer = Writer { conn, events };
-                for msg in rx {
+                while let Ok(msg) = rx.recv() {
                     writer.handle(msg);
+                    loop {
+                        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                            Ok(msg) => writer.handle(msg),
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                let _ = writer.conn.execute_batch(
+                                    "PRAGMA optimize;
+                                    DELETE FROM search_hit WHERE fetched_at <= unixepoch()-604800;
+                                    INSERT INTO fts(fts,rank) VALUES('merge',16);",
+                                );
+                                break;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
                 }
             })
             .map_err(|_| StoreError::Closed)?;
@@ -346,6 +362,19 @@ impl Writer {
                 drop(reply.send(result.map(|_| ()).map_err(Into::into)));
             }
             StoreMsg::Sync { batch, reply } => drop(reply.send(self.apply_sync(&batch))),
+            StoreMsg::SearchHits { account, query, ids, reply } => {
+                drop(reply.send(index::save_hits(&mut self.conn, account, &query, &ids)));
+            }
+            StoreMsg::ClearSearch { account, reply } => {
+                drop(
+                    reply.send(
+                        self.conn
+                            .execute("DELETE FROM search_hit WHERE account_key=?", [account.0])
+                            .map(|_| ())
+                            .map_err(Into::into),
+                    ),
+                );
+            }
             StoreMsg::Intent { account, thread, intent, now, reply } => {
                 drop(reply.send(self.intent(account, thread, intent, now)));
             }
@@ -379,6 +408,7 @@ impl Writer {
         let (out, cause) = f(&tx, &mut touched)?;
         let mut deltas = CountDeltas::new();
         for thread in touched {
+            tx.prepare_cached("DELETE FROM search_hit WHERE thread_key=?")?.execute([thread.0])?;
             if let Some((account, old, new)) = recompute_thread(&tx, thread)? {
                 for view in View::ALL {
                     let threads = i64::from(new.in_view(view)) - i64::from(old.in_view(view));
@@ -454,13 +484,6 @@ impl Writer {
 
     fn remove_account(&mut self, account: AccountKey) -> Result<()> {
         let tx = self.conn.transaction()?;
-        for table in ["body", "attachment", "fts"] {
-            let key = if table == "fts" { "rowid" } else { "msg_key" };
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE {key} IN (SELECT msg_key FROM message WHERE account_key=?1)"),
-                [account.0],
-            )?;
-        }
         tx.execute(
             "DELETE FROM wake WHERE thread_key IN (SELECT thread_key FROM thread WHERE account_key=?1)",
             [account.0],
@@ -476,6 +499,8 @@ impl Writer {
             [account.0],
         )?;
         for table in [
+            "search_hit",
+            "contact",
             "snooze",
             "thread_label",
             "message",
@@ -505,10 +530,7 @@ impl Writer {
                     }
                     HistoryChange::Deleted { gm_id } => {
                         if let Some((msg_key, thread, _)) = find_message(tx, account, gm_id)? {
-                            for table in ["message", "body", "attachment", "fts"] {
-                                let key = if table == "fts" { "rowid" } else { "msg_key" };
-                                tx.execute(&format!("DELETE FROM {table} WHERE {key} = ?1"), [msg_key])?;
-                            }
+                            tx.execute("DELETE FROM message WHERE msg_key=?", [msg_key])?;
                             touched.insert(thread);
                         }
                     }
@@ -719,11 +741,11 @@ impl Writer {
     fn store_bodies(&mut self, account: AccountKey, bodies: &[BodyRow], now: i64) -> Result<()> {
         let tx = self.conn.transaction()?;
         for b in bodies {
-            let Some((msg_key, subject, people)) = tx
+            let Some(msg_key) = tx
                 .query_row(
-                    "SELECT msg_key, subject, from_name FROM message WHERE account_key = ?1 AND gm_id = ?2",
+                    "SELECT msg_key FROM message WHERE account_key = ?1 AND gm_id = ?2",
                     params![account.0, b.gm_id],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+                    |r| r.get::<_, i64>(0),
                 )
                 .optional()?
             else {
@@ -740,11 +762,12 @@ impl Writer {
                     params![msg_key, a.part_id, a.gm_att_id, a.name, a.mime, a.size, a.content_id],
                 )?;
             }
-            // A contentless table can't update one column: replace the whole row.
-            tx.execute("DELETE FROM fts WHERE rowid = ?1", [msg_key])?;
+            let names = b.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(" ");
+            let drive = b.index_text.contains("drive.google.com/") || b.index_text.contains("docs.google.com/");
             tx.execute(
-                "INSERT INTO fts (rowid, subject, people, body) VALUES (?1, ?2, ?3, ?4)",
-                params![msg_key, subject, people, b.index_text],
+                "UPDATE message SET filenames=?2,has_attachment=?3,has_drive=?4 WHERE msg_key=?1
+                 AND (filenames<>?2 OR has_attachment<>?3 OR has_drive<>?4)",
+                params![msg_key, names, !b.attachments.is_empty(), drive],
             )?;
         }
         tx.commit()?;
@@ -785,14 +808,27 @@ fn upsert_message(tx: &Transaction<'_>, account: AccountKey, m: &MessageMeta) ->
     let labels = encode_labels(&m.labels);
     if let Some((msg_key, _, _)) = find_message(tx, account, &m.gm_id)? {
         tx.execute(
-            "UPDATE message SET labels_server = ?2, recipients = ?3, cc = ?4, mailing_list = ?5, failed_sender_domain = ?6 WHERE msg_key = ?1",
-            params![msg_key, labels, m.to, m.cc, m.mailing_list, m.failed_sender_domain],
+            "UPDATE message SET labels_server=?2,recipients=?3,cc=?4,mailing_list=?5,failed_sender_domain=?6,
+             bcc=?7,list_id=?8,delivered_to=?9,rfc822_id=?10,size_estimate=?11 WHERE msg_key=?1",
+            params![
+                msg_key,
+                labels,
+                m.to,
+                m.cc,
+                m.mailing_list,
+                m.failed_sender_domain,
+                m.bcc,
+                m.list_id,
+                m.delivered_to,
+                m.rfc822_id,
+                m.size_estimate
+            ],
         )?;
     } else {
         tx.execute(
             "INSERT INTO message (account_key, gm_id, thread_key, internal_ts, from_name, subject, snippet,
-               labels_server, labels_visible, recipients, cc, mailing_list, failed_sender_domain)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11, ?12)",
+               labels_server, labels_visible, recipients, cc, mailing_list, failed_sender_domain,bcc,list_id,delivered_to,rfc822_id,size_estimate)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11, ?12,?13,?14,?15,?16,?17)",
             params![
                 account.0,
                 m.gm_id,
@@ -805,15 +841,11 @@ fn upsert_message(tx: &Transaction<'_>, account: AccountKey, m: &MessageMeta) ->
                 m.to,
                 m.cc,
                 m.mailing_list,
-                m.failed_sender_domain
+                m.failed_sender_domain,m.bcc,m.list_id,m.delivered_to,m.rfc822_id,m.size_estimate
             ],
         )?;
-        // Subject and people are searchable at once; the body column fills in when the body arrives.
-        tx.execute(
-            "INSERT INTO fts (rowid, subject, people, body) VALUES (?1, ?2, ?3, '')",
-            params![tx.last_insert_rowid(), m.subject, m.from],
-        )?;
     }
+    index::contacts(tx, account, &m.from, &m.to)?;
     Ok(ThreadKey(thread))
 }
 
@@ -1055,6 +1087,7 @@ impl Reader {
         let conn =
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         conn.execute_batch("PRAGMA cache_size = -1024;")?;
+        index::register(&conn)?;
         Ok(Reader { conn })
     }
 
@@ -1137,7 +1170,7 @@ impl Reader {
     /// Chronological headers for the reading pane. Bodies are loaded independently.
     pub fn conversation(&self, account: AccountKey, thread: ThreadKey) -> Result<Vec<MessageMeta>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT gm_id, gm_thread_id, internal_ts, from_name, m.subject, m.snippet, labels_visible, recipients, cc, mailing_list, failed_sender_domain
+            "SELECT gm_id, gm_thread_id, internal_ts, from_name, m.subject, m.snippet, labels_visible, recipients, cc, mailing_list, failed_sender_domain,bcc,list_id,delivered_to,rfc822_id,size_estimate
              FROM message m JOIN thread USING(thread_key) WHERE m.account_key=?1 AND thread_key=?2
              ORDER BY internal_ts, msg_key",
         )?;
@@ -1154,6 +1187,11 @@ impl Reader {
                 cc: r.get(8)?,
                 mailing_list: r.get(9)?,
                 failed_sender_domain: r.get(10)?,
+                bcc: r.get(11)?,
+                list_id: r.get(12)?,
+                delivered_to: r.get(13)?,
+                rfc822_id: r.get(14)?,
+                size_estimate: r.get::<_, Option<i64>>(15)?.unwrap_or_default(),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1332,31 +1370,6 @@ impl Reader {
 
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
         Ok(self.conn.query_row("SELECT value FROM setting WHERE key = ?1", [key], |r| r.get(0)).optional()?)
-    }
-
-    /// Threads matching a local search, newest first. `None` when the query uses an operator
-    /// only the server understands.
-    pub fn search(&self, accounts: &[AccountKey], query: &str, limit: usize) -> Result<Option<Vec<ThreadRow>>> {
-        let Some(q) = crate::search::parse(query) else {
-            return Ok(None);
-        };
-        let (sql, mut values) = crate::search::to_sql(&q, accounts.len());
-        values.extend(accounts.iter().map(|a| a.0.into()));
-        values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
-            Ok(ThreadRow {
-                time: r.get(0)?,
-                thread: ThreadKey(r.get(1)?),
-                subject: r.get(2)?,
-                participants: r.get(3)?,
-                snippet: r.get(4)?,
-                msg_count: r.get(5)?,
-                unread: r.get(6)?,
-                woken: r.get(7)?,
-            })
-        })?;
-        Ok(Some(rows.collect::<rusqlite::Result<_>>()?))
     }
 
     /// Thread rows for messages, newest first, such as server search results.

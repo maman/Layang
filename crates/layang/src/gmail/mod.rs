@@ -371,6 +371,7 @@ impl Session {
     fn resync(&mut self) -> Result<(), String> {
         let store = &self.store;
         let local = self.reader.server_labels(self.account).map_err(err)?;
+        store.clear_search_hits(self.account).map_err(err)?;
         let cached = local.len();
         let t = Instant::now();
         let (_, units) = sync::resync(self.account, local, &mut |r| self.gmail.fetch(r), &mut |b| store.apply_sync(b))
@@ -456,24 +457,14 @@ impl Session {
             Some(rows) => println!("local: {} threads in {local_ms:.2} ms", rows.len()),
             None => println!("local: query needs the server"),
         }
-        let store = &self.store;
-        let reader = &self.reader;
-        let known = |id: &str| reader.has_message(self.account, id).unwrap_or(false);
         let t = Instant::now();
-        let (ids, units) =
-            sync::server_search(self.account, query, 20, known, &mut |r| self.gmail.fetch(r), &mut |b| {
-                store.apply_sync(b)
-            })
-            .map_err(err)?;
-        let server = self.reader.rows_for_messages(self.account, &ids).map_err(err)?;
-        let mut merged: Vec<ThreadKey> = local.unwrap_or_default().iter().map(|r| r.thread).collect();
-        let added = server.iter().filter(|r| !merged.contains(&r.thread)).count();
-        merged.extend(server.iter().map(|r| r.thread));
-        merged.dedup();
+        let (count, units) =
+            sync::server_search(self.account, query, 20, &self.reader, &self.store, &mut |r| self.gmail.fetch(r))
+                .map_err(err)?;
+        let merged = self.reader.search(&[self.account], query, 50).map_err(err)?.unwrap_or_default();
         println!(
-            "server: {} messages in {} threads, {added} threads not in the local results, {units} units, {:.2} s",
-            ids.len(),
-            server.len(),
+            "server: {count} messages, {} cached threads after merging, {units} units, {:.2} s",
+            merged.len(),
             t.elapsed().as_secs_f64()
         );
         Ok(())

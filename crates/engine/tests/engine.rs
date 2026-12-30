@@ -189,20 +189,25 @@ fn labels(ls: &[&str]) -> Labels {
     ls.iter().map(|s| (*s).to_owned()).collect()
 }
 
-fn meta(id: &str, thread: &str, ts: i64, ls: &[&str]) -> MessageMeta {
-    MessageMeta {
+fn meta(id: &str, thread: &str, ts: i64, ls: &[&str]) -> Box<MessageMeta> {
+    Box::new(MessageMeta {
         gm_id: id.into(),
         gm_thread_id: thread.into(),
         internal_ts: ts,
         from: "Ann <ann@example.com>".into(),
         to: String::new(),
         cc: String::new(),
+        bcc: String::new(),
+        list_id: String::new(),
+        delivered_to: String::new(),
+        rfc822_id: String::new(),
+        size_estimate: 0,
         mailing_list: false,
         failed_sender_domain: None,
         subject: thread.into(),
         snippet: String::new(),
         labels: labels(ls),
-    }
+    })
 }
 
 /// A Gmail mock serving `history.list` two records a page and `messages.get` metadata.
@@ -732,7 +737,7 @@ fn gmail_accounts_sync_and_archive_independently_and_removal_purges_the_cache() 
             0
         );
     }
-    assert_eq!(conn.query_row("SELECT count(*) FROM fts", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(r.search(&[A, b], "confidential", 10).unwrap().unwrap(), []);
     db.store = None;
     let (store, _) = Store::open(&path, || {}).unwrap();
     assert!(store.register_account("work", "work@example.invalid").unwrap().0 > b.0);
@@ -884,18 +889,125 @@ fn bodies_are_stored_compressed_and_searchable_locally_and_server_search_adds_wh
     assert_eq!(subjects("is:unread"), Some(vec!["B".to_owned()]));
     assert_eq!(subjects("from:ann in:inbox"), Some(vec!["B".to_owned(), "A".to_owned()]));
     assert_eq!(subjects("meeting is:unread"), Some(vec![]));
-    assert_eq!(subjects("label:work"), None, "user labels go to the server");
+    assert_eq!(subjects("label:work"), Some(vec![]));
+    assert_eq!(subjects("filename:pdf"), Some(vec!["A".to_owned()]));
 
     let mut gmail = gmail_with(&[("m9", "t9", 9_000, &["Label_9"])], 10);
     gmail.messages.get_mut("m9").unwrap()["payload"]["headers"][1]["value"] = json!("budget report");
-    let known = |id: &str| db.reader.has_message(A, id).unwrap();
-    let (ids, units) = engine::sync::server_search(A, "budget", 20, known, &mut |r| gmail.handle(r), &mut |b| {
-        db.store().apply_sync(b)
-    })
+    let query = "inside attachment";
+    assert_eq!(subjects(query), Some(vec![]));
+    let mut remote = |r: &Request| match r {
+        Request::MessagesList { filter: Some(Filter::Query(q)), .. } if q == query => {
+            Ok(json!({"messages":[{"id":"m9"}]}).to_string())
+        }
+        _ => gmail.handle(r),
+    };
+    assert_eq!(engine::sync::server_search(A, query, 20, &db.reader, db.store(), &mut remote).unwrap(), (1, 25));
+    assert_eq!(subjects(query), Some(vec!["budget report".to_owned()]));
+    let offline = Reader::open(&db.dir.join("mail.db")).unwrap();
+    assert_eq!(offline.search(&[A], " inside   attachment ", 10).unwrap().unwrap()[0].subject, "budget report");
+    assert_eq!(offline.search(&[AccountKey(2)], query, 10).unwrap().unwrap(), []);
+    assert!(
+        engine::sync::server_search(A, query, 20, &db.reader, db.store(), &mut |_| Err(ApiError::Transient)).is_err()
+    );
+    assert_eq!(subjects(query), Some(vec!["budget report".to_owned()]));
+    db.store()
+        .apply_sync(SyncBatch {
+            account: A,
+            changes: vec![HistoryChange::LabelsAdded { gm_id: "m9".into(), labels: labels(&["TRASH"]) }],
+            cursor: None,
+        })
+        .unwrap();
+    assert_eq!(subjects(query), Some(vec![]));
+}
+
+#[test]
+fn local_operators_match_gmail_fixture_before_and_after_server_merge() {
+    let db = Db::new("operator-parity");
+    let store = db.store();
+    let mut a =
+        meta("a", "Budget report", 1_000, &[INBOX, "UNREAD", "STARRED", "IMPORTANT", "Label_1", "CATEGORY_PERSONAL"]);
+    a.to = "bob@example.org".into();
+    a.cc = "sam@example.org".into();
+    a.bcc = "team@example.org".into();
+    a.list_id = "news.example.org".into();
+    a.delivered_to = "alias@example.org".into();
+    a.rfc822_id = "<id@example.org>".into();
+    a.size_estimate = 2048;
+    let mut b = meta("b", "Weekend", 3_000, &["SENT"]);
+    b.from = "pat@example.org".into();
+    b.size_estimate = 128;
+    store.set_setting("labels", r#"[["Label_1","Work"]]"#).unwrap();
+    store
+        .apply_sync(SyncBatch {
+            account: A,
+            changes: vec![HistoryChange::Added(a), HistoryChange::Added(b)],
+            cursor: None,
+        })
+        .unwrap();
+    let body = engine::body::into_row(
+        "a".into(),
+        None,
+        Some("revised schedule https://drive.google.com/file/1".into()),
+        vec![engine::model::AttachmentMeta {
+            part_id: "1".into(),
+            gm_att_id: "pdf".into(),
+            name: "agenda.pdf".into(),
+            mime: "application/pdf".into(),
+            size: 500,
+            content_id: None,
+        }],
+    )
     .unwrap();
-    assert_eq!((ids.as_slice(), units), (&["m9".to_owned()][..], 25));
-    let rows = db.reader.rows_for_messages(A, &ids).unwrap();
-    assert_eq!(rows.iter().map(|r| r.subject.as_str()).collect::<Vec<_>>(), ["budget report"]);
+    store.store_bodies(A, vec![body], 0).unwrap();
+    assert_eq!(db.reader.contact_suggestions(A, "Bo").unwrap(), ["bob@example.org"]);
+    for (id, subject, queries) in [
+        (
+            "a",
+            "Budget report",
+            &[
+                "from:ann",
+                "to:bob",
+                "cc:sam",
+                "bcc:team",
+                "list:news.example.org",
+                "deliveredto:alias",
+                "rfc822msgid:id@example.org",
+                "subject:budget",
+                "label:Work",
+                "in:inbox",
+                "is:unread",
+                "is:starred",
+                "is:important",
+                "has:attachment",
+                "has:drive",
+                "has:userlabels",
+                "filename:pdf",
+                "category:primary",
+                "before:2",
+                "older_than:1y in:inbox",
+                "larger:1k",
+                "size:500",
+                "\"revised schedule\"",
+                "(subject:budget OR subject:invoice) -from:pat",
+                "{is:important is:unread}",
+            ][..],
+        ),
+        ("b", "Weekend", &["after:2", "is:read", "has:nouserlabels", "smaller:1k", "in:sent"][..]),
+    ] {
+        for &q in queries {
+            let local = db.reader.search(&[A], q, 10).unwrap().unwrap();
+            assert_eq!(local.iter().map(|row| row.subject.as_str()).collect::<Vec<_>>(), [subject], "{q}");
+            let mut remote = |r: &Request| match r {
+                Request::MessagesList { filter: Some(Filter::Query(query)), .. } if query == q => {
+                    Ok(json!({"messages":[{"id":id}]}).to_string())
+                }
+                _ => Err(ApiError::Permanent(400)),
+            };
+            assert_eq!(engine::sync::server_search(A, q, 20, &db.reader, store, &mut remote).unwrap(), (1, 5));
+            assert_eq!(db.reader.search(&[A], q, 10).unwrap().unwrap(), local, "{q}");
+        }
+    }
 }
 
 #[test]
