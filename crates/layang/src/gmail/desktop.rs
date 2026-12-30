@@ -47,6 +47,8 @@ mod ffi {
         #[qinvokable]
         fn change(self: &Mailbox, request: &QString);
         #[qinvokable]
+        fn compose(self: &Mailbox, account: i64, key: &QString, mode: &QString, due: i64, snapshot: &QString);
+        #[qinvokable]
         fn search(self: &Mailbox, query: &QString);
         #[qinvokable]
         fn load_more(self: &Mailbox);
@@ -82,6 +84,7 @@ enum Command {
     Open(ThreadKey),
     Read(String, u64),
     Change(String),
+    Compose(AccountKey, String, String, i64, String),
     Undo(i64),
     SignIn {
         expected: AccountKey,
@@ -166,6 +169,9 @@ impl ffi::Mailbox {
     }
     fn change(&self, request: &QString) {
         self.send(Command::Change(request.to_string()));
+    }
+    fn compose(&self, account: i64, key: &QString, mode: &QString, due: i64, snapshot: &QString) {
+        self.send(Command::Compose(AccountKey(account), key.to_string(), mode.to_string(), due, snapshot.to_string()));
     }
     fn undo(&self, op: i64) {
         self.send(Command::Undo(op));
@@ -669,10 +675,33 @@ impl Cache {
                 }
                 return Ok(());
             }
+            Command::Compose(account, key, mode, due, snapshot) => {
+                let result = self.compose(account, &key, &mode, due, &snapshot);
+                emit(ui, json!({"type":"compose","key":key,"mode":mode,"error":result.err()}));
+                return Ok(());
+            }
             Command::Change(request) => self.change(ui, &request),
             Command::Undo(op) => self.undo(ui, op),
         }
         self.folders(ui)
+    }
+
+    fn compose(
+        &self,
+        account: AccountKey,
+        key: &str,
+        mode: &str,
+        due: i64,
+        snapshot: &str,
+    ) -> Result<(), &'static str> {
+        let draft = engine::store::compose::Draft::prepare(account, key.to_owned(), mode, due, snapshot)?;
+        self.store.queue_compose(draft).map_err(|_| "Could not save this message locally.")?;
+        if !self.offline.contains(&account)
+            && let Some((tx, _)) = self.workers.get(&account)
+        {
+            let _ = tx.send(Network::Flush);
+        }
+        Ok(())
     }
 
     fn page(&self, ui: &Ui, offset: u32) -> engine::store::Result<()> {
@@ -958,6 +987,7 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
     loop {
         session.gmail.failure = None;
         let deadline = flush.unwrap_or(next).min(next);
+        let mut outgoing = false;
         let reload = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Ok(Network::Fetch(id, generation)) => {
@@ -992,6 +1022,7 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
             }
             Err(mpsc::RecvTimeoutError::Timeout) if flush == Some(deadline) => {
                 flush = None;
+                outgoing = true;
                 session.flush_ops().is_ok_and(|n| n > 0)
             }
             event => {
@@ -1013,6 +1044,7 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
                     })
                     .is_ok();
                 let changed = ok && (manual || directory) && session.directory().is_ok();
+                outgoing = ok;
                 if changed {
                     directory = false;
                 }
@@ -1024,6 +1056,12 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
                 changed || manual || before != session.reader.history_cursor(account).ok()
             }
         };
+        if outgoing && session.gmail.failure.is_none() && session.flush_outgoing().is_err() {
+            emit(
+                ui,
+                json!({"type":"error","text":"Gmail did not confirm the change. Check Drafts and Sent before trying again."}),
+            );
+        }
         if let Some(error) = session.gmail.failure {
             status(ui, account, failure_state(error));
             if error == ApiError::Transient {
@@ -1037,6 +1075,11 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
 }
 
 impl Session {
+    fn flush_outgoing(&mut self) -> Result<(), sync::SyncError> {
+        while self.store.dispatch_compose(self.account, now_ms(), |req| self.gmail.fetch(req))? {}
+        Ok(())
+    }
+
     fn directory(&mut self) -> Result<(), String> {
         let prefix = if self.account == ACCOUNT { String::new() } else { format!("{}:", self.account.0) };
         let profile: Value = serde_json::from_str(&self.gmail.fetch(&Request::Profile).map_err(err)?).map_err(err)?;

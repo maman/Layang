@@ -487,6 +487,13 @@ Item {
         saveTimer.restart()
     }
 
+    function flushSave() {
+        if (saveTimer.running) {
+            saveTimer.stop()
+            saveDraft(snapshot())
+        }
+    }
+
     function appendRecipients(kind, items) {
         if (!items || items.length === 0)
             return
@@ -1748,7 +1755,7 @@ Item {
                                     x: Math.min(0, fromCombo.parent.width - width)
                                     y: fromCombo.height
                                     Repeater {
-                                        model: root.fromOptions.length ? [root.fromOptions[root.fromIndex]].concat(root.fromOptions) : []
+                                        model: root.fromOptions[root.fromIndex] ? [root.fromOptions[root.fromIndex]].concat(root.fromOptions) : []
                                         delegate: QQC.MenuItem {
                                             id: choice
                                             required property int index

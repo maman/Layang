@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
+pub mod compose;
 mod drafts;
 mod index;
 pub use drafts::{DraftTransfer, DraftWrite};
@@ -43,6 +44,11 @@ INSERT OR IGNORE INTO account_identity(account_key) SELECT account_key FROM acco
 CREATE TABLE IF NOT EXISTS pending_op(op_id INTEGER PRIMARY KEY AUTOINCREMENT, account_key INT, thread_key INT,
   payload TEXT, state INT, not_before INT, attempts INT);
 CREATE INDEX IF NOT EXISTS op_due ON pending_op(state, not_before) WHERE state < 2;
+CREATE TABLE IF NOT EXISTS outgoing(op_id INTEGER PRIMARY KEY, local_id TEXT NOT NULL UNIQUE,
+  gmail_id TEXT, raw BLOB NOT NULL, revision INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS expire_outgoing AFTER DELETE ON pending_op WHEN OLD.thread_key IS NULL BEGIN
+  DELETE FROM outgoing WHERE op_id=OLD.op_id;
+END;
 CREATE TABLE IF NOT EXISTS draft_transfer(
   op_id INTEGER PRIMARY KEY, src INT NOT NULL, dst INT NOT NULL CHECK(dst != src),
   src_id TEXT, dst_id TEXT, src_raw BLOB NOT NULL, dst_raw BLOB NOT NULL,
@@ -148,6 +154,20 @@ type Reply<T> = mpsc::Sender<Result<T>>;
 
 /// Requests the store thread serves, in arrival order.
 enum StoreMsg {
+    Compose {
+        draft: compose::Draft,
+        reply: Reply<()>,
+    },
+    TakeOutgoing {
+        account: AccountKey,
+        now: i64,
+        reply: Reply<Option<compose::Write>>,
+    },
+    OutgoingResult {
+        write: compose::Write,
+        result: std::result::Result<String, crate::sync::ApiError>,
+        reply: Reply<()>,
+    },
     AddAccount {
         account: AccountKey,
         reply: Reply<()>,
@@ -283,6 +303,12 @@ impl Store {
         }
         backfill_virtual_labels(&mut conn)?;
         index::initialize(&mut conn)?;
+        // A crash after POST but before its acknowledgement must not resend mail.
+        conn.execute(
+            "UPDATE pending_op SET state=?1 WHERE state=?2 AND op_id IN
+          (SELECT op_id FROM outgoing WHERE gmail_id IS NULL OR payload IN ('send','sendAndArchive'))",
+            params![compose::UNCERTAIN, IN_FLIGHT],
+        )?;
         conn.execute(
             "UPDATE pending_op SET state=?1, attempts=attempts+1 WHERE thread_key IS NULL AND state=?2",
             params![QUEUED, IN_FLIGHT],
@@ -430,6 +456,9 @@ impl Writer {
     fn handle(&mut self, msg: StoreMsg) {
         // A dropped reply receiver only means the caller stopped waiting.
         match msg {
+            StoreMsg::Compose { draft, reply } => drop(reply.send(self.compose(&draft))),
+            StoreMsg::TakeOutgoing { account, now, reply } => drop(reply.send(self.take_outgoing(account, now))),
+            StoreMsg::OutgoingResult { write, result, reply } => drop(reply.send(self.finish_outgoing(&write, result))),
             StoreMsg::AddAccount { account, reply } => drop(reply.send(self.add_account(account))),
             StoreMsg::RegisterAccount { sub, email, reply } => drop(reply.send(self.register_account(&sub, &email))),
             StoreMsg::BindAccount { account, sub, reply } => drop(reply.send(self.bind_account(account, &sub))),

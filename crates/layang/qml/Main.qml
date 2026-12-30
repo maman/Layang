@@ -49,6 +49,7 @@ Kirigami.ApplicationWindow {
     property string query: ""
     property bool searching: false
     property bool changing: false
+    property int nextComposer: 0
     property double undoId: -1
     readonly property string viewId: query ? "~search:" + query : folderId
     readonly property string folderTitle: query ? qsTr("Search") : folders.find(f => f.id === folderId)?.name ?? qsTr("Inbox")
@@ -126,7 +127,7 @@ Kirigami.ApplicationWindow {
                 showPassiveNotification(qsTr("Waiting for the sending address."))
                 break
             }
-            const composer = composeWindow.createObject(window, {draft: {from, fromChoices: senders,
+            const composer = composeWindow.createObject(window, {localId: Date.now() + ":" + (++nextComposer), draft: {from, fromChoices: senders,
                 undoSendSeconds: preferences.undoSendSeconds}})
             composer.requestActivate()
             break
@@ -189,13 +190,27 @@ Kirigami.ApplicationWindow {
     Component {
         id: composeWindow
         ComposeWindow {
+            id: composer
             transientParent: window
             accounts: window.accounts
             width: Math.min(660, window.width)
             height: window.wideScreen ? 580 : window.height
             offline: window.syncStatus === "offline"
-            onDiscard: close()
-            onClosing: destroy()
+            function write(snapshot, mode, when) {
+                if (mode === "save") ++saving
+                mailbox.compose(snapshot.from.account, localId, mode, when, JSON.stringify(snapshot))
+            }
+            onSaveDraft: snapshot => write(snapshot, "save", 0)
+            onSubmit: (snapshot, mode, when) => write(snapshot, mode, when)
+            onDiscard: snapshot => write(snapshot, "discard", 0)
+            Connections {
+                target: mailbox
+                function onUpdate(json) {
+                    const e = JSON.parse(json)
+                    if (e.type === "compose" && e.key === composer.localId)
+                        composer.acknowledge(e.mode, e.error)
+                }
+            }
         }
     }
     Loader {

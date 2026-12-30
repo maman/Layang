@@ -17,17 +17,42 @@ Kirigami.ApplicationWindow {
     // The main window's sync state. Offline, drafts stay on this computer and Send
     // goes to the Outbox until the connection returns.
     property bool offline: false
-    // The engine has no draft or send calls yet. saveDraft and submit are where they
-    // plug in; until then nothing leaves this computer. submit fires only after the
-    // undo-send delay has passed without Undo.
+    required property string localId
     signal submit(var draft, string mode, double when)
     signal saveDraft(var draft)
-    signal discard()
+    signal discard(var snapshot)
+    property int saving: 0
+    property bool closeAfterSave: false
+    property bool finished: false
 
-    // Mock acknowledgement until the engine stores drafts: report the save as done,
-    // on this computer while offline.
-    function acknowledge(snapshot) {
-        draft = Object.assign(snapshot, {offline, savedAt: Date.now()})
+    onClosing: event => {
+        if (!finished) {
+            form.flushSave()
+            if (saving) {
+                closeAfterSave = true
+                event.accepted = false
+                return
+            }
+        }
+        destroy()
+    }
+
+    function acknowledge(mode, error) {
+        if (mode === "save") --saving
+        if (error) {
+            closeAfterSave = false
+            if (mode !== "save") {
+                show()
+                requestActivate()
+            }
+            showPassiveNotification(error)
+        } else if (mode === "save") {
+            form.savedAt = Date.now()
+            if (closeAfterSave && !saving) close()
+        } else {
+            finished = true
+            close()
+        }
     }
     onOfflineChanged: if (form.ready) draft = Object.assign(form.snapshot(), {offline})
     Component.onCompleted: if (offline) draft = Object.assign({}, draft, {offline})
@@ -38,10 +63,11 @@ Kirigami.ApplicationWindow {
     property var queued: null
     function queue(snapshot, mode, when) {
         if (mode === "schedule") {
+            hide()
             submit(snapshot, mode, when)
-            close()
             return
         }
+        saveDraft(snapshot)
         queued = {snapshot, mode}
         undoWindow.interval = Math.max(1, Number(snapshot.undoSendSeconds) || 5) * 1000
         undoWindow.restart()
@@ -61,7 +87,6 @@ Kirigami.ApplicationWindow {
         onTriggered: {
             window.submit(window.queued.snapshot, window.queued.mode, 0)
             window.queued = null
-            window.close()
         }
     }
 
@@ -75,11 +100,8 @@ Kirigami.ApplicationWindow {
             draft: window.draft
             accounts: window.accounts
             onSubmit: (draft, mode, when) => window.queue(draft, mode, when)
-            onSaveDraft: draft => {
-                window.saveDraft(draft)
-                window.acknowledge(draft)
-            }
-            onDiscard: window.discard()
+            onSaveDraft: draft => window.saveDraft(draft)
+            onDiscard: window.discard(form.snapshot())
         }
     }
 }

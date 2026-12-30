@@ -15,6 +15,73 @@ use serde_json::{Value, json};
 const A: AccountKey = AccountKey(1);
 
 #[test]
+fn compose_keeps_the_final_edit_and_never_replays_an_unconfirmed_send() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use engine::store::compose::Draft;
+    let mut db = Db::new("compose");
+    let draft = |subject: &str, mode, due| {
+        let data = json!({"from":{"email":"author@example.invalid"},"to":[{"email":"reader@example.invalid"}],
+            "cc":[],"bcc":[],"subject":subject,"body":"plain","bodyHtml":"<b>rich</b>",
+            "attachments":[],"inReplyTo":"","references":""});
+        Draft::prepare(A, "window".into(), mode, due, &data.to_string())
+    };
+    assert!(draft("hello\r\nBcc: injected", "send", 0).is_err());
+    let store = db.store();
+    store.queue_compose(draft("first", "save", 0).unwrap()).unwrap();
+    assert!(
+        store
+            .dispatch_compose(A, 0, |req| {
+                assert_eq!(req.path(), "drafts?fields=id");
+                store.queue_compose(draft("second", "save", 0).unwrap()).unwrap();
+                Ok(json!({"id":"d1","message":{"id":"m1"}}).to_string())
+            })
+            .unwrap()
+    );
+    assert!(
+        store
+            .dispatch_compose(A, 1, |req| {
+                assert_eq!(req.path(), "drafts/d1?fields=id");
+                Ok(json!({"id":"d1"}).to_string())
+            })
+            .unwrap()
+    );
+    assert!(!store.dispatch_compose(A, 6000, |_| Err(ApiError::Auth)).unwrap());
+    store.queue_compose(draft("final", "schedule", 10000).unwrap()).unwrap();
+    assert!(!store.dispatch_compose(A, 9999, |_| Err(ApiError::Auth)).unwrap());
+    assert!(!store.dispatch_compose(AccountKey(2), 10000, |_| Err(ApiError::Auth)).unwrap());
+    let mut sent = 0;
+    assert!(
+        store
+            .dispatch_compose(A, 10000, |req| {
+                assert_eq!(req.path(), "drafts/send?fields=id,threadId");
+                let body: Value = serde_json::from_str(&req.body().unwrap()).unwrap();
+                assert_eq!(body["id"], "d1");
+                let raw = String::from_utf8(URL_SAFE_NO_PAD.decode(body["message"]["raw"].as_str().unwrap()).unwrap())
+                    .unwrap();
+                assert!(
+                    raw.contains("Subject: final")
+                        && raw.contains("reader@example.invalid")
+                        && raw.contains("multipart/alternative")
+                );
+                sent += 1;
+                Err(ApiError::Transient)
+            })
+            .is_err()
+    );
+    db.store = None;
+    let (reopened, _) = Store::open(&db.dir.join("mail.db"), || {}).unwrap();
+    assert!(
+        !reopened
+            .dispatch_compose(A, 20000, |_| {
+                sent += 1;
+                Ok("{}".into())
+            })
+            .unwrap()
+    );
+    assert_eq!(sent, 1);
+}
+
+#[test]
 fn forwarding_requires_an_accepted_destination_before_posting() {
     let mut created = Vec::new();
     let mut gmail = |request: &Request| match request {
@@ -299,6 +366,9 @@ impl MockGmail {
                 if found { Ok(json!({ "id": id }).to_string()) } else { Err(ApiError::NotFound) }
             }
             Request::SendAsList
+            | Request::SaveDraft { .. }
+            | Request::Send { .. }
+            | Request::DiscardDraft { .. }
             | Request::ForwardingAddresses
             | Request::CreateForwardingFilter { .. }
             | Request::MessageFull { .. }

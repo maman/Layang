@@ -228,6 +228,12 @@ impl Gmail {
             || oauth::renew_access(&self.http, &self.client, &self.sub),
             |token| {
                 let res = match req.body() {
+                    Some(json) if matches!(req, Request::SaveDraft { id: Some(_), .. }) => {
+                        self.http.put_json(&url, token, json)
+                    }
+                    None if matches!(req, Request::DiscardDraft { .. }) => {
+                        self.http.delete_json(&url, token, String::new())
+                    }
                     Some(json) => self.http.post_json(&url, token, json),
                     None => self.http.get(&url, token),
                 }?;

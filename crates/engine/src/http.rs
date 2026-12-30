@@ -84,6 +84,10 @@ impl Http {
         self.send(Method::DELETE, url, Some(bearer), Some(("application/json", json.into())))
     }
 
+    pub fn put_json(&self, url: &str, bearer: &str, json: String) -> Result<Response, ApiError> {
+        self.send(Method::PUT, url, Some(bearer), Some(("application/json", json.into())))
+    }
+
     fn send(
         &self,
         method: Method,

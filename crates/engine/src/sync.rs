@@ -101,6 +101,17 @@ impl Filter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     Profile,
+    SaveDraft {
+        id: Option<String>,
+        raw: String,
+    },
+    Send {
+        id: Option<String>,
+        raw: String,
+    },
+    DiscardDraft {
+        id: String,
+    },
     Watch {
         topic: String,
     },
@@ -166,7 +177,8 @@ impl Request {
             Request::MessageGet { .. } | Request::AttachmentGet { .. } => 20,
             Request::ThreadGet { .. } => 40,
             Request::MessageFull { .. } => 60,
-            Request::Watch { .. } => 100,
+            Request::SaveDraft { .. } | Request::DiscardDraft { .. } => 15,
+            Request::Watch { .. } | Request::Send { .. } => 100,
         }
     }
 
@@ -175,6 +187,11 @@ impl Request {
     pub fn path(&self) -> String {
         match self {
             Request::Profile => "profile?fields=historyId,emailAddress".to_owned(),
+            Request::SaveDraft { id: None, .. } => "drafts?fields=id".into(),
+            Request::SaveDraft { id: Some(id), .. } => format!("drafts/{}?fields=id", crate::oauth::encode(id)),
+            Request::DiscardDraft { id } => format!("drafts/{}", crate::oauth::encode(id)),
+            Request::Send { id: Some(_), .. } => "drafts/send?fields=id,threadId".into(),
+            Request::Send { id: None, .. } => "messages/send?fields=id,threadId".into(),
             Request::Watch { .. } => "watch?fields=expiration".to_owned(),
             Request::LabelsList => "labels?fields=labels(id,name,type,labelListVisibility)".to_owned(),
             Request::ForwardingAddresses => {
@@ -209,10 +226,13 @@ impl Request {
         }
     }
 
-    /// The JSON body of a POST, or `None` for a GET.
+    /// The JSON body of a POST or PUT.
     #[must_use]
     pub fn body(&self) -> Option<String> {
         match self {
+            Request::SaveDraft { raw, .. } => Some(serde_json::json!({"message":{"raw":raw}}).to_string()),
+            Request::Send { id: Some(id), raw } => Some(serde_json::json!({"id":id,"message":{"raw":raw}}).to_string()),
+            Request::Send { id: None, raw } => Some(serde_json::json!({"raw":raw}).to_string()),
             Request::CreateForwardingFilter { query, address } => Some(
                 serde_json::json!({
                     "criteria": {"query": query}, "action": {"forward": address}
