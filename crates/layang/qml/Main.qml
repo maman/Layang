@@ -193,7 +193,7 @@ Kirigami.ApplicationWindow {
             accounts: window.accounts
             width: Math.min(660, window.width)
             height: window.wideScreen ? 580 : window.height
-            onSubmit: showPassiveNotification(qsTr("Sending is not available yet. Your message is still open."))
+            offline: window.syncStatus === "offline"
             onDiscard: close()
             onClosing: destroy()
         }

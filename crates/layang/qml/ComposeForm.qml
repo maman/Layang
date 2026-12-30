@@ -270,8 +270,10 @@ Item {
 
     function plainToHtml(text) {
         const value = text === undefined || text === null ? "" : String(text)
+        // Qt drops the format of an empty paragraph, so an empty body holds a zero-width
+        // space: typed paragraphs then inherit the 10 px paragraph spacing.
         if (value === "")
-            return ""
+            return '<p style="margin-top:0px;margin-bottom:10px;line-height:120%;">\u200b</p>'
         const paragraphs = value.replace(/\r\n/g, "\n").split(/\n{2,}/)
         const out = []
         for (let i = 0; i < paragraphs.length; ++i) {
@@ -288,6 +290,7 @@ Item {
         if (!editor)
             return ""
         return editor.getText(0, editor.length)
+            .replace(/\u200b/g, "")
             .replace(/\u2029/g, "\n\n")
             .replace(/\u2028/g, "\n")
             .replace(/\u00a0/g, " ")
@@ -463,7 +466,7 @@ Item {
             bcc: bccList.map(item => copyObject(item)),
             subject: subjectField.text,
             body: plainBody(),
-            bodyHtml: editor.text,
+            bodyHtml: editor.text.replace(/\u200b/g, ""),
             attachments: attachments.map(item => copyObject(item)),
             offline: offline,
             savedAt: savedAt,
@@ -853,7 +856,7 @@ Item {
             visible: root.offline
             type: Kirigami.MessageType.Information
             position: Kirigami.InlineMessage.Position.Header
-            font.pixelSize: 12
+            icon.name: "view-refresh"
             text: qsTr("You're offline. Send puts the message in the Outbox until the connection returns.")
         }
 
@@ -960,14 +963,14 @@ Item {
                     }
                 }
 
-                // Custom split Send button: two ToolButtons in one frame,
-                // a Kirigami.Separator between them, the arrow opens a Menu.
+                // Custom split Send button (decision log): two ToolButtons in one
+                // 1 px frame with a Kirigami.Separator between them. Send is solid
+                // highlight blue; disabled it turns flat and dimmed while the arrow,
+                // its own tab stop, stays enabled and opens the menu.
                 Rectangle {
                     id: splitSend
-                    Layout.preferredHeight: 30
-                    Layout.preferredWidth: sendRow.implicitWidth + 4
                     implicitHeight: 30
-                    implicitWidth: sendRow.implicitWidth + 4
+                    implicitWidth: sendRow.implicitWidth + 2 * sendRow.anchors.margins
                     color: "transparent"
                     radius: 5
                     border.width: 1
@@ -976,53 +979,84 @@ Item {
                     RowLayout {
                         id: sendRow
                         anchors.fill: parent
-                        anchors.margins: 2
+                        anchors.margins: 3
                         spacing: 0
 
                         QQC.ToolButton {
                             id: sendButton
                             objectName: "composeSendButton"
                             Layout.fillHeight: true
+                            leftPadding: 8
+                            rightPadding: 10
+                            topPadding: 0
+                            bottomPadding: 0
                             text: qsTr("Send")
                             icon.name: "mail-send"
-                            icon.width: 16
-                            icon.height: 16
                             enabled: root.validNow
-                            highlighted: root.validNow
                             Accessible.name: qsTr("Send")
                             QQC.ToolTip.text: qsTr("Send (Ctrl+Return)")
+                            QQC.ToolTip.visible: hovered
+                            QQC.ToolTip.delay: Kirigami.Units.toolTipDelay
                             onClicked: root.sendNow("send")
+                            background: Rectangle {
+                                radius: 3
+                                color: !sendButton.enabled ? "transparent"
+                                    : sendButton.down ? Qt.darker(root.highlightColor, 1.15) : root.highlightColor
+                            }
+                            contentItem: RowLayout {
+                                spacing: 6
+                                opacity: sendButton.enabled ? 1 : 0.45
+                                Kirigami.Icon {
+                                    source: sendButton.icon.name
+                                    isMask: true
+                                    color: sendButton.enabled ? root.highlightedTextColor : root.textColor
+                                    implicitWidth: Kirigami.Units.iconSizes.small
+                                    implicitHeight: Kirigami.Units.iconSizes.small
+                                }
+                                QQC.Label {
+                                    text: sendButton.text
+                                    color: sendButton.enabled ? root.highlightedTextColor : root.textColor
+                                }
+                            }
                         }
 
-                        Rectangle {
-                            Layout.preferredWidth: 1
-                            Layout.preferredHeight: 18
-                            Layout.alignment: Qt.AlignVCenter
-                            Layout.leftMargin: 3
-                            Layout.rightMargin: 1
-                            color: root.sepColor
+                        Kirigami.Separator {
+                            Layout.fillHeight: true
+                            Layout.topMargin: 2
+                            Layout.bottomMargin: 2
+                            Layout.leftMargin: 2
+                            Layout.rightMargin: 2
                         }
 
                         QQC.ToolButton {
                             id: moreSendButton
                             objectName: "composeMoreSendButton"
                             Layout.fillHeight: true
+                            leftPadding: 5
+                            rightPadding: 5
+                            topPadding: 0
+                            bottomPadding: 0
                             text: qsTr("More Send Options")
                             display: QQC.ToolButton.IconOnly
                             icon.name: "go-down"
-                            icon.width: 16
-                            icon.height: 16
                             focusPolicy: Qt.TabFocus
                             Accessible.name: qsTr("More Send Options")
                             QQC.ToolTip.text: qsTr("More Send Options")
-                            onClicked: sendMenu.open()
+                            QQC.ToolTip.visible: hovered && !sendMenu.visible
+                            QQC.ToolTip.delay: Kirigami.Units.toolTipDelay
+                            onClicked: root.presentSendMenu()
                             background: Rectangle {
                                 radius: 3
-                                color: sendMenu.visible ? root.hoverColor
-                                    : moreSendButton.hovered || moreSendButton.down ? root.hoverColor : "transparent"
+                                color: sendMenu.visible || moreSendButton.hovered || moreSendButton.down ? root.hoverColor : "transparent"
+                            }
+                            contentItem: Kirigami.Icon {
+                                source: "go-down"
+                                isMask: true
+                                color: root.textColor
+                                implicitWidth: Kirigami.Units.iconSizes.small
+                                implicitHeight: Kirigami.Units.iconSizes.small
                             }
                         }
-
                     }
                 }
             }
@@ -1039,7 +1073,560 @@ Item {
                 id: formColumn
                 width: parent.width
 
-                // From
+                // To
+                Item {
+                    width: parent.width
+                    height: Math.max(40, toRow.implicitHeight + (root.narrow ? 8 : 0))
+                    Rectangle {
+                        visible: root.invalidText(root.toList) === ""
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 1
+                        color: root.sepColor
+                    }
+                    RowLayout {
+                        id: toRow
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: Math.max(40, implicitHeight)
+                        spacing: 0
+                        QQC.Label {
+                            Layout.preferredWidth: 72
+                            Layout.alignment: Qt.AlignTop
+                            Layout.topMargin: 11
+                            leftPadding: 16
+                            rightPadding: 0
+                            text: qsTr("To")
+                            textFormat: Text.PlainText
+                            color: root.dimColor
+                            elide: Text.ElideRight
+                        }
+                        Item {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Math.max(40, toFlow.implicitHeight + (root.narrow ? 8 : 0))
+                            MouseArea {
+                                anchors.fill: parent
+                                acceptedButtons: Qt.LeftButton
+                                onClicked: toInput.forceActiveFocus()
+                            }
+                            Flow {
+                                id: toFlow
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.rightMargin: 0
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 5
+                                Repeater {
+                                    model: root.toList
+                                    Kirigami.Chip {
+                                        id: toChip
+                                        required property int index
+                                        required property var modelData
+                                        property bool invalid: !modelData.valid
+                                        property string chipText: root.recipientDisplay(modelData)
+                                        text: chipText
+                                        closable: false
+                                        implicitHeight: 22
+                                        leftPadding: 7
+                                        rightPadding: 5
+                                        topPadding: 0
+                                        bottomPadding: 0
+                                        font.pixelSize: 12
+                                        implicitWidth: implicitContentWidth + leftPadding + rightPadding
+                                        onRemoved: root.removeRecipient("to", index)
+                                        background: Rectangle {
+                                            color: root.buttonColor
+                                            border.width: 1
+                                            border.color: root.buttonBorderColor
+                                            radius: 4
+                                        }
+                                        contentItem: RowLayout {
+                                            spacing: 5
+                                            Kirigami.Icon {
+                                                visible: toChip.invalid
+                                                source: "dialog-warning"
+                                                Layout.preferredWidth: 13
+                                                Layout.preferredHeight: 13
+                                                Layout.alignment: Qt.AlignVCenter
+                                            }
+                                            QQC.Label {
+                                                text: toChip.chipText
+                                                font.pixelSize: 12
+                                                color: root.textColor
+                                                textFormat: Text.PlainText
+                                                elide: Text.ElideRight
+                                                Layout.preferredWidth: Math.min(implicitWidth, 150)
+                                                Layout.alignment: Qt.AlignVCenter
+                                            }
+                                            QQC.ToolButton {
+                                                Layout.preferredWidth: 14
+                                                Layout.preferredHeight: 14
+                                                Layout.alignment: Qt.AlignVCenter
+                                                implicitWidth: 14
+                                                implicitHeight: 14
+                                                padding: 0
+                                                display: QQC.ToolButton.IconOnly
+                                                opacity: 0.7
+                                                contentItem: Kirigami.Icon {
+                                                    source: "window-close"
+                                                    isMask: true
+                                                    color: root.textColor
+                                                    implicitWidth: 11
+                                                    implicitHeight: 11
+                                                }
+                                                background: Item {}
+                                                Accessible.name: qsTr("Remove %1").arg(toChip.chipText)
+                                                onClicked: toChip.removed()
+                                            }
+                                        }
+                                    }
+                                }
+                                QQC.TextField {
+                                    id: toInput
+                                    objectName: "composeToInput"
+                                    width: root.toList.length === 0 ? Math.max(160, contentWidth + 14) : (toInput.text.length > 0 ? Math.max(56, contentWidth + 14) : 6)
+                                    height: 24
+                                    padding: 0
+                                    leftPadding: 0
+                                    rightPadding: 0
+                                    topPadding: 0
+                                    bottomPadding: 0
+                                    placeholderText: root.toList.length === 0 ? qsTr("Name or email") : ""
+                                    color: root.textColor
+                                    placeholderTextColor: root.dimColor
+                                    selectByMouse: true
+                                    background: Item {}
+                                    onEditingFinished: root.commitInput("to")
+                                    Keys.onPressed: event => {
+                                        if (event.key === Qt.Key_Comma || event.key === Qt.Key_Semicolon) {
+                                            root.commitInput("to")
+                                            event.accepted = true
+                                        } else if (event.key === Qt.Key_Tab) {
+                                            root.commitInput("to")
+                                        } else if (event.key === Qt.Key_Space && toInput.text.indexOf("@") >= 0) {
+                                            root.commitInput("to")
+                                            event.accepted = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        RowLayout {
+                            id: toButtons
+                            Layout.alignment: Qt.AlignTop
+                            Layout.topMargin: 5
+                            Layout.rightMargin: root.narrow ? 10 : 12
+                            spacing: 0
+                            visible: !root.narrow
+                            QQC.ToolButton {
+                                text: qsTr("Cc")
+                                flat: true
+                                Accessible.name: qsTr("Show Cc")
+                                onClicked: root.toggleCc()
+                            }
+                            QQC.ToolButton {
+                                text: qsTr("Bcc")
+                                flat: true
+                                Accessible.name: qsTr("Show Bcc")
+                                onClicked: root.toggleBcc()
+                            }
+                        }
+                        QQC.ToolButton {
+                            visible: root.narrow
+                            Layout.alignment: Qt.AlignTop
+                            Layout.topMargin: 5
+                            Layout.rightMargin: 10
+                            text: qsTr("Cc/Bcc")
+                            flat: true
+                            Accessible.name: qsTr("Show Cc and Bcc")
+                            onClicked: root.toggleCcBcc()
+                        }
+                    }
+                }
+
+                // Invalid recipient error under To
+                Item {
+                    width: parent.width
+                    visible: root.invalidText(root.toList) !== ""
+                    height: visible ? toErrorLayout.implicitHeight + 12 : 0
+                    RowLayout {
+                        id: toErrorLayout
+                        x: 72
+                        width: parent.width - 72 - (root.narrow ? 10 : 12)
+                        anchors.top: parent.top
+                        spacing: 6
+                        Kirigami.Icon {
+                            source: "dialog-warning"
+                            Layout.preferredWidth: 15
+                            Layout.preferredHeight: 15
+                            Layout.alignment: Qt.AlignTop
+                            Layout.topMargin: 0
+                        }
+                        QQC.Label {
+                            Layout.fillWidth: true
+                            text: root.recipientError(root.invalidText(root.toList))
+                            textFormat: Text.PlainText
+                            color: root.negativeColor
+                            font.pixelSize: 12
+                            wrapMode: Text.Wrap
+                        }
+                    }
+                    Rectangle {
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 1
+                        color: root.sepColor
+                    }
+                }
+
+                // Cc
+                Item {
+                    width: parent.width
+                    visible: root.showCc
+                    height: visible ? Math.max(40, ccRow.implicitHeight + (root.narrow ? 8 : 0)) : 0
+                    Rectangle {
+                        visible: root.invalidText(root.ccList) === ""
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 1
+                        color: root.sepColor
+                    }
+                    RowLayout {
+                        id: ccRow
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: Math.max(40, implicitHeight)
+                        spacing: 0
+                        QQC.Label {
+                            Layout.preferredWidth: 72
+                            Layout.alignment: Qt.AlignTop
+                            Layout.topMargin: 11
+                            leftPadding: 16
+                            rightPadding: 0
+                            text: qsTr("Cc")
+                            textFormat: Text.PlainText
+                            color: root.dimColor
+                            elide: Text.ElideRight
+                        }
+                        Item {
+                            Layout.fillWidth: true
+                            Layout.rightMargin: root.narrow ? 10 : 12
+                            Layout.preferredHeight: Math.max(40, ccFlow.implicitHeight + (root.narrow ? 8 : 0))
+                            MouseArea {
+                                anchors.fill: parent
+                                acceptedButtons: Qt.LeftButton
+                                onClicked: ccInput.forceActiveFocus()
+                            }
+                            Flow {
+                                id: ccFlow
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 5
+                                Repeater {
+                                    model: root.ccList
+                                    Kirigami.Chip {
+                                        id: ccChip
+                                        required property int index
+                                        required property var modelData
+                                        property bool invalid: !modelData.valid
+                                        property string chipText: root.recipientDisplay(modelData)
+                                        text: chipText
+                                        closable: false
+                                        implicitHeight: 22
+                                        leftPadding: 7
+                                        rightPadding: 5
+                                        topPadding: 0
+                                        bottomPadding: 0
+                                        font.pixelSize: 12
+                                        implicitWidth: implicitContentWidth + leftPadding + rightPadding
+                                        onRemoved: root.removeRecipient("cc", index)
+                                        background: Rectangle {
+                                            color: root.buttonColor
+                                            border.width: 1
+                                            border.color: root.buttonBorderColor
+                                            radius: 4
+                                        }
+                                        contentItem: RowLayout {
+                                            spacing: 5
+                                            Kirigami.Icon {
+                                                visible: ccChip.invalid
+                                                source: "dialog-warning"
+                                                Layout.preferredWidth: 13
+                                                Layout.preferredHeight: 13
+                                                Layout.alignment: Qt.AlignVCenter
+                                            }
+                                            QQC.Label {
+                                                text: ccChip.chipText
+                                                font.pixelSize: 12
+                                                color: root.textColor
+                                                textFormat: Text.PlainText
+                                                elide: Text.ElideRight
+                                                Layout.preferredWidth: Math.min(implicitWidth, 150)
+                                                Layout.alignment: Qt.AlignVCenter
+                                            }
+                                            QQC.ToolButton {
+                                                Layout.preferredWidth: 14
+                                                Layout.preferredHeight: 14
+                                                Layout.alignment: Qt.AlignVCenter
+                                                implicitWidth: 14
+                                                implicitHeight: 14
+                                                padding: 0
+                                                display: QQC.ToolButton.IconOnly
+                                                opacity: 0.7
+                                                contentItem: Kirigami.Icon {
+                                                    source: "window-close"
+                                                    isMask: true
+                                                    color: root.textColor
+                                                    implicitWidth: 11
+                                                    implicitHeight: 11
+                                                }
+                                                background: Item {}
+                                                Accessible.name: qsTr("Remove %1").arg(ccChip.chipText)
+                                                onClicked: ccChip.removed()
+                                            }
+                                        }
+                                    }
+                                }
+                                QQC.TextField {
+                                    id: ccInput
+                                    objectName: "composeCcInput"
+                                    width: root.ccList.length === 0 ? Math.max(120, contentWidth + 14) : (ccInput.text.length > 0 ? Math.max(56, contentWidth + 14) : 6)
+                                    height: 24
+                                    padding: 0
+                                    leftPadding: 0
+                                    rightPadding: 0
+                                    topPadding: 0
+                                    bottomPadding: 0
+                                    color: root.textColor
+                                    selectByMouse: true
+                                    background: Item {}
+                                    onEditingFinished: root.commitInput("cc")
+                                    Keys.onPressed: event => {
+                                        if (event.key === Qt.Key_Comma || event.key === Qt.Key_Semicolon) {
+                                            root.commitInput("cc")
+                                            event.accepted = true
+                                        } else if (event.key === Qt.Key_Space && ccInput.text.indexOf("@") >= 0) {
+                                            root.commitInput("cc")
+                                            event.accepted = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Invalid recipient error under Cc
+                Item {
+                    width: parent.width
+                    visible: root.showCc && root.invalidText(root.ccList) !== ""
+                    height: visible ? ccErrorLayout.implicitHeight + 12 : 0
+                    RowLayout {
+                        id: ccErrorLayout
+                        x: 72
+                        width: parent.width - 72 - (root.narrow ? 10 : 12)
+                        anchors.top: parent.top
+                        spacing: 6
+                        Kirigami.Icon {
+                            source: "dialog-warning"
+                            Layout.preferredWidth: 15
+                            Layout.preferredHeight: 15
+                            Layout.alignment: Qt.AlignTop
+                        }
+                        QQC.Label {
+                            Layout.fillWidth: true
+                            text: root.recipientError(root.invalidText(root.ccList))
+                            textFormat: Text.PlainText
+                            color: root.negativeColor
+                            font.pixelSize: 12
+                            wrapMode: Text.Wrap
+                        }
+                    }
+                    Rectangle {
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 1
+                        color: root.sepColor
+                    }
+                }
+
+                // Bcc
+                Item {
+                    width: parent.width
+                    visible: root.showBcc
+                    height: visible ? Math.max(40, bccRow.implicitHeight + (root.narrow ? 8 : 0)) : 0
+                    Rectangle {
+                        visible: root.invalidText(root.bccList) === ""
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 1
+                        color: root.sepColor
+                    }
+                    RowLayout {
+                        id: bccRow
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: Math.max(40, implicitHeight)
+                        spacing: 0
+                        QQC.Label {
+                            Layout.preferredWidth: 72
+                            Layout.alignment: Qt.AlignTop
+                            Layout.topMargin: 11
+                            leftPadding: 16
+                            rightPadding: 0
+                            text: qsTr("Bcc")
+                            textFormat: Text.PlainText
+                            color: root.dimColor
+                            elide: Text.ElideRight
+                        }
+                        Item {
+                            Layout.fillWidth: true
+                            Layout.rightMargin: root.narrow ? 10 : 12
+                            Layout.preferredHeight: Math.max(40, bccFlow.implicitHeight + (root.narrow ? 8 : 0))
+                            MouseArea {
+                                anchors.fill: parent
+                                acceptedButtons: Qt.LeftButton
+                                onClicked: bccInput.forceActiveFocus()
+                            }
+                            Flow {
+                                id: bccFlow
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 5
+                                Repeater {
+                                    model: root.bccList
+                                    Kirigami.Chip {
+                                        id: bccChip
+                                        required property int index
+                                        required property var modelData
+                                        property bool invalid: !modelData.valid
+                                        property string chipText: root.recipientDisplay(modelData)
+                                        text: chipText
+                                        closable: false
+                                        implicitHeight: 22
+                                        leftPadding: 7
+                                        rightPadding: 5
+                                        topPadding: 0
+                                        bottomPadding: 0
+                                        font.pixelSize: 12
+                                        implicitWidth: implicitContentWidth + leftPadding + rightPadding
+                                        onRemoved: root.removeRecipient("bcc", index)
+                                        background: Rectangle {
+                                            color: root.buttonColor
+                                            border.width: 1
+                                            border.color: root.buttonBorderColor
+                                            radius: 4
+                                        }
+                                        contentItem: RowLayout {
+                                            spacing: 5
+                                            Kirigami.Icon {
+                                                visible: bccChip.invalid
+                                                source: "dialog-warning"
+                                                Layout.preferredWidth: 13
+                                                Layout.preferredHeight: 13
+                                                Layout.alignment: Qt.AlignVCenter
+                                            }
+                                            QQC.Label {
+                                                text: bccChip.chipText
+                                                font.pixelSize: 12
+                                                color: root.textColor
+                                                textFormat: Text.PlainText
+                                                elide: Text.ElideRight
+                                                Layout.preferredWidth: Math.min(implicitWidth, 150)
+                                                Layout.alignment: Qt.AlignVCenter
+                                            }
+                                            QQC.ToolButton {
+                                                Layout.preferredWidth: 14
+                                                Layout.preferredHeight: 14
+                                                Layout.alignment: Qt.AlignVCenter
+                                                implicitWidth: 14
+                                                implicitHeight: 14
+                                                padding: 0
+                                                display: QQC.ToolButton.IconOnly
+                                                opacity: 0.7
+                                                contentItem: Kirigami.Icon {
+                                                    source: "window-close"
+                                                    isMask: true
+                                                    color: root.textColor
+                                                    implicitWidth: 11
+                                                    implicitHeight: 11
+                                                }
+                                                background: Item {}
+                                                Accessible.name: qsTr("Remove %1").arg(bccChip.chipText)
+                                                onClicked: bccChip.removed()
+                                            }
+                                        }
+                                    }
+                                }
+                                QQC.TextField {
+                                    id: bccInput
+                                    objectName: "composeBccInput"
+                                    width: root.bccList.length === 0 ? Math.max(120, contentWidth + 14) : (bccInput.text.length > 0 ? Math.max(56, contentWidth + 14) : 6)
+                                    height: 24
+                                    padding: 0
+                                    leftPadding: 0
+                                    rightPadding: 0
+                                    topPadding: 0
+                                    bottomPadding: 0
+                                    color: root.textColor
+                                    selectByMouse: true
+                                    background: Item {}
+                                    onEditingFinished: root.commitInput("bcc")
+                                    Keys.onPressed: event => {
+                                        if (event.key === Qt.Key_Comma || event.key === Qt.Key_Semicolon) {
+                                            root.commitInput("bcc")
+                                            event.accepted = true
+                                        } else if (event.key === Qt.Key_Space && bccInput.text.indexOf("@") >= 0) {
+                                            root.commitInput("bcc")
+                                            event.accepted = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Invalid recipient error under Bcc
+                Item {
+                    width: parent.width
+                    visible: root.showBcc && root.invalidText(root.bccList) !== ""
+                    height: visible ? bccErrorLayout.implicitHeight + 12 : 0
+                    RowLayout {
+                        id: bccErrorLayout
+                        x: 72
+                        width: parent.width - 72 - (root.narrow ? 10 : 12)
+                        anchors.top: parent.top
+                        spacing: 6
+                        Kirigami.Icon {
+                            source: "dialog-warning"
+                            Layout.preferredWidth: 15
+                            Layout.preferredHeight: 15
+                            Layout.alignment: Qt.AlignTop
+                        }
+                        QQC.Label {
+                            Layout.fillWidth: true
+                            text: root.recipientError(root.invalidText(root.bccList))
+                            textFormat: Text.PlainText
+                            color: root.negativeColor
+                            font.pixelSize: 12
+                            wrapMode: Text.Wrap
+                        }
+                    }
+                    Rectangle {
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 1
+                        color: root.sepColor
+                    }
+                }
+
+                // Subject
                 Item {
                     width: parent.width
                     height: 40
@@ -1049,6 +1636,47 @@ Item {
                         height: 1
                         color: root.sepColor
                     }
+                    RowLayout {
+                        anchors.fill: parent
+                        spacing: 0
+                        QQC.Label {
+                            Layout.preferredWidth: 72
+                            Layout.preferredHeight: 40
+                            leftPadding: 16
+                            rightPadding: 0
+                            text: qsTr("Subject")
+                            textFormat: Text.PlainText
+                            color: root.dimColor
+                            verticalAlignment: Text.AlignVCenter
+                            elide: Text.ElideRight
+                        }
+                        QQC.TextField {
+                            id: subjectField
+                            objectName: "composeSubject"
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            Layout.rightMargin: root.narrow ? 10 : 12
+                            padding: 0
+                            leftPadding: 0
+                            rightPadding: 0
+                            topPadding: 0
+                            bottomPadding: 0
+                            verticalAlignment: TextInput.AlignVCenter
+                            color: root.textColor
+                            placeholderTextColor: root.dimColor
+                            selectByMouse: true
+                            background: Item {}
+                            onTextChanged: {
+                                if (root.ready && !root.loading)
+                                    root.scheduleSave()
+                            }
+                        }
+                    }
+                }
+                // From
+                Item {
+                    width: parent.width
+                    height: 40
                     RowLayout {
                         anchors.fill: parent
                         spacing: 0
@@ -1173,597 +1801,6 @@ Item {
                     }
                 }
 
-                // To
-                Item {
-                    width: parent.width
-                    height: Math.max(40, toRow.implicitHeight + (root.narrow ? 8 : 0))
-                    Rectangle {
-                        visible: root.invalidText(root.toList) === ""
-                        anchors.bottom: parent.bottom
-                        width: parent.width
-                        height: 1
-                        color: root.sepColor
-                    }
-                    RowLayout {
-                        id: toRow
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.verticalCenter: parent.verticalCenter
-                        height: Math.max(40, implicitHeight)
-                        spacing: 0
-                        QQC.Label {
-                            Layout.preferredWidth: 72
-                            Layout.alignment: Qt.AlignTop
-                            Layout.topMargin: 11
-                            leftPadding: 16
-                            rightPadding: 0
-                            text: qsTr("To")
-                            textFormat: Text.PlainText
-                            color: root.dimColor
-                            elide: Text.ElideRight
-                        }
-                        Item {
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: Math.max(40, toFlow.implicitHeight + (root.narrow ? 8 : 0))
-                            MouseArea {
-                                anchors.fill: parent
-                                acceptedButtons: Qt.LeftButton
-                                onClicked: toInput.forceActiveFocus()
-                            }
-                            Flow {
-                                id: toFlow
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.rightMargin: 0
-                                anchors.verticalCenter: parent.verticalCenter
-                                spacing: 5
-                                Repeater {
-                                    model: root.toList
-                                    Kirigami.Chip {
-                                        id: toChip
-                                        required property int index
-                                        required property var modelData
-                                        property bool invalid: !modelData.valid
-                                        property string chipText: root.recipientDisplay(modelData)
-                                        text: chipText
-                                        closable: true
-                                        implicitHeight: 22
-                                        leftPadding: 7
-                                        rightPadding: 5
-                                        topPadding: 0
-                                        bottomPadding: 0
-                                        font.pixelSize: 12
-                                        implicitWidth: implicitContentWidth + leftPadding + rightPadding
-                                        onRemoved: root.removeRecipient("to", index)
-                                        background: Rectangle {
-                                            color: root.buttonColor
-                                            border.width: 1
-                                            border.color: root.buttonBorderColor
-                                            radius: 4
-                                        }
-                                        contentItem: RowLayout {
-                                            spacing: 5
-                                            Kirigami.Icon {
-                                                visible: toChip.invalid
-                                                source: "dialog-warning"
-                                                isMask: true
-                                                color: root.negativeColor
-                                                Layout.preferredWidth: 13
-                                                Layout.preferredHeight: 13
-                                                Layout.alignment: Qt.AlignVCenter
-                                            }
-                                            QQC.Label {
-                                                text: toChip.chipText
-                                                font.pixelSize: 12
-                                                color: root.textColor
-                                                textFormat: Text.PlainText
-                                                elide: Text.ElideRight
-                                                Layout.preferredWidth: Math.min(implicitWidth, 150)
-                                                Layout.alignment: Qt.AlignVCenter
-                                            }
-                                            QQC.ToolButton {
-                                                Layout.preferredWidth: 14
-                                                Layout.preferredHeight: 14
-                                                Layout.alignment: Qt.AlignVCenter
-                                                implicitWidth: 14
-                                                implicitHeight: 14
-                                                padding: 0
-                                                display: QQC.ToolButton.IconOnly
-                                                icon.name: "dialog-close"
-                                                icon.width: 11
-                                                icon.height: 11
-                                                background: Item {}
-                                                Accessible.name: qsTr("Remove %1").arg(toChip.chipText)
-                                                onClicked: toChip.removed()
-                                            }
-                                        }
-                                    }
-                                }
-                                QQC.TextField {
-                                    id: toInput
-                                    objectName: "composeToInput"
-                                    width: root.toList.length === 0 ? Math.max(160, contentWidth + 14) : (toInput.text.length > 0 ? Math.max(56, contentWidth + 14) : 6)
-                                    height: 24
-                                    padding: 0
-                                    leftPadding: 0
-                                    rightPadding: 0
-                                    topPadding: 0
-                                    bottomPadding: 0
-                                    placeholderText: root.toList.length === 0 ? qsTr("Name or email") : ""
-                                    color: root.textColor
-                                    placeholderTextColor: root.dimColor
-                                    selectByMouse: true
-                                    background: Item {}
-                                    onEditingFinished: root.commitInput("to")
-                                    Keys.onPressed: event => {
-                                        if (event.key === Qt.Key_Comma || event.key === Qt.Key_Semicolon) {
-                                            root.commitInput("to")
-                                            event.accepted = true
-                                        } else if (event.key === Qt.Key_Tab) {
-                                            root.commitInput("to")
-                                        } else if (event.key === Qt.Key_Space && toInput.text.indexOf("@") >= 0) {
-                                            root.commitInput("to")
-                                            event.accepted = true
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        RowLayout {
-                            id: toButtons
-                            Layout.alignment: Qt.AlignTop
-                            Layout.topMargin: 5
-                            Layout.rightMargin: root.narrow ? 10 : 12
-                            spacing: 0
-                            visible: !root.narrow
-                            QQC.ToolButton {
-                                text: qsTr("Cc")
-                                flat: true
-                                Accessible.name: qsTr("Show Cc")
-                                onClicked: root.toggleCc()
-                            }
-                            QQC.ToolButton {
-                                text: qsTr("Bcc")
-                                flat: true
-                                Accessible.name: qsTr("Show Bcc")
-                                onClicked: root.toggleBcc()
-                            }
-                        }
-                        QQC.ToolButton {
-                            visible: root.narrow
-                            Layout.alignment: Qt.AlignTop
-                            Layout.topMargin: 5
-                            Layout.rightMargin: 10
-                            text: qsTr("Cc/Bcc")
-                            flat: true
-                            Accessible.name: qsTr("Show Cc and Bcc")
-                            onClicked: root.toggleCcBcc()
-                        }
-                    }
-                }
-
-                // Invalid recipient error under To
-                Item {
-                    width: parent.width
-                    visible: root.invalidText(root.toList) !== ""
-                    height: visible ? toErrorLayout.implicitHeight + 12 : 0
-                    RowLayout {
-                        id: toErrorLayout
-                        x: 72
-                        width: parent.width - 72 - (root.narrow ? 10 : 12)
-                        anchors.top: parent.top
-                        spacing: 6
-                        Kirigami.Icon {
-                            source: "dialog-warning"
-                            isMask: true
-                            color: root.negativeColor
-                            Layout.preferredWidth: 15
-                            Layout.preferredHeight: 15
-                            Layout.alignment: Qt.AlignTop
-                            Layout.topMargin: 0
-                        }
-                        QQC.Label {
-                            Layout.fillWidth: true
-                            text: root.recipientError(root.invalidText(root.toList))
-                            textFormat: Text.PlainText
-                            color: root.negativeColor
-                            font.pixelSize: 12
-                            wrapMode: Text.Wrap
-                        }
-                    }
-                    Rectangle {
-                        anchors.bottom: parent.bottom
-                        width: parent.width
-                        height: 1
-                        color: root.sepColor
-                    }
-                }
-
-                // Cc
-                Item {
-                    width: parent.width
-                    visible: root.showCc
-                    height: visible ? Math.max(40, ccRow.implicitHeight + (root.narrow ? 8 : 0)) : 0
-                    Rectangle {
-                        visible: root.invalidText(root.ccList) === ""
-                        anchors.bottom: parent.bottom
-                        width: parent.width
-                        height: 1
-                        color: root.sepColor
-                    }
-                    RowLayout {
-                        id: ccRow
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.verticalCenter: parent.verticalCenter
-                        height: Math.max(40, implicitHeight)
-                        spacing: 0
-                        QQC.Label {
-                            Layout.preferredWidth: 72
-                            Layout.alignment: Qt.AlignTop
-                            Layout.topMargin: 11
-                            leftPadding: 16
-                            rightPadding: 0
-                            text: qsTr("Cc")
-                            textFormat: Text.PlainText
-                            color: root.dimColor
-                            elide: Text.ElideRight
-                        }
-                        Item {
-                            Layout.fillWidth: true
-                            Layout.rightMargin: root.narrow ? 10 : 12
-                            Layout.preferredHeight: Math.max(40, ccFlow.implicitHeight + (root.narrow ? 8 : 0))
-                            MouseArea {
-                                anchors.fill: parent
-                                acceptedButtons: Qt.LeftButton
-                                onClicked: ccInput.forceActiveFocus()
-                            }
-                            Flow {
-                                id: ccFlow
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.verticalCenter: parent.verticalCenter
-                                spacing: 5
-                                Repeater {
-                                    model: root.ccList
-                                    Kirigami.Chip {
-                                        id: ccChip
-                                        required property int index
-                                        required property var modelData
-                                        property bool invalid: !modelData.valid
-                                        property string chipText: root.recipientDisplay(modelData)
-                                        text: chipText
-                                        closable: true
-                                        implicitHeight: 22
-                                        leftPadding: 7
-                                        rightPadding: 5
-                                        topPadding: 0
-                                        bottomPadding: 0
-                                        font.pixelSize: 12
-                                        implicitWidth: implicitContentWidth + leftPadding + rightPadding
-                                        onRemoved: root.removeRecipient("cc", index)
-                                        background: Rectangle {
-                                            color: root.buttonColor
-                                            border.width: 1
-                                            border.color: root.buttonBorderColor
-                                            radius: 4
-                                        }
-                                        contentItem: RowLayout {
-                                            spacing: 5
-                                            Kirigami.Icon {
-                                                visible: ccChip.invalid
-                                                source: "dialog-warning"
-                                                isMask: true
-                                                color: root.negativeColor
-                                                Layout.preferredWidth: 13
-                                                Layout.preferredHeight: 13
-                                                Layout.alignment: Qt.AlignVCenter
-                                            }
-                                            QQC.Label {
-                                                text: ccChip.chipText
-                                                font.pixelSize: 12
-                                                color: root.textColor
-                                                textFormat: Text.PlainText
-                                                elide: Text.ElideRight
-                                                Layout.preferredWidth: Math.min(implicitWidth, 150)
-                                                Layout.alignment: Qt.AlignVCenter
-                                            }
-                                            QQC.ToolButton {
-                                                Layout.preferredWidth: 14
-                                                Layout.preferredHeight: 14
-                                                Layout.alignment: Qt.AlignVCenter
-                                                implicitWidth: 14
-                                                implicitHeight: 14
-                                                padding: 0
-                                                display: QQC.ToolButton.IconOnly
-                                                icon.name: "dialog-close"
-                                                icon.width: 11
-                                                icon.height: 11
-                                                background: Item {}
-                                                Accessible.name: qsTr("Remove %1").arg(ccChip.chipText)
-                                                onClicked: ccChip.removed()
-                                            }
-                                        }
-                                    }
-                                }
-                                QQC.TextField {
-                                    id: ccInput
-                                    objectName: "composeCcInput"
-                                    width: root.ccList.length === 0 ? Math.max(120, contentWidth + 14) : (ccInput.text.length > 0 ? Math.max(56, contentWidth + 14) : 6)
-                                    height: 24
-                                    padding: 0
-                                    leftPadding: 0
-                                    rightPadding: 0
-                                    topPadding: 0
-                                    bottomPadding: 0
-                                    color: root.textColor
-                                    selectByMouse: true
-                                    background: Item {}
-                                    onEditingFinished: root.commitInput("cc")
-                                    Keys.onPressed: event => {
-                                        if (event.key === Qt.Key_Comma || event.key === Qt.Key_Semicolon) {
-                                            root.commitInput("cc")
-                                            event.accepted = true
-                                        } else if (event.key === Qt.Key_Space && ccInput.text.indexOf("@") >= 0) {
-                                            root.commitInput("cc")
-                                            event.accepted = true
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Invalid recipient error under Cc
-                Item {
-                    width: parent.width
-                    visible: root.showCc && root.invalidText(root.ccList) !== ""
-                    height: visible ? ccErrorLayout.implicitHeight + 12 : 0
-                    RowLayout {
-                        id: ccErrorLayout
-                        x: 72
-                        width: parent.width - 72 - (root.narrow ? 10 : 12)
-                        anchors.top: parent.top
-                        spacing: 6
-                        Kirigami.Icon {
-                            source: "dialog-warning"
-                            isMask: true
-                            color: root.negativeColor
-                            Layout.preferredWidth: 15
-                            Layout.preferredHeight: 15
-                            Layout.alignment: Qt.AlignTop
-                        }
-                        QQC.Label {
-                            Layout.fillWidth: true
-                            text: root.recipientError(root.invalidText(root.ccList))
-                            textFormat: Text.PlainText
-                            color: root.negativeColor
-                            font.pixelSize: 12
-                            wrapMode: Text.Wrap
-                        }
-                    }
-                    Rectangle {
-                        anchors.bottom: parent.bottom
-                        width: parent.width
-                        height: 1
-                        color: root.sepColor
-                    }
-                }
-
-                // Bcc
-                Item {
-                    width: parent.width
-                    visible: root.showBcc
-                    height: visible ? Math.max(40, bccRow.implicitHeight + (root.narrow ? 8 : 0)) : 0
-                    Rectangle {
-                        visible: root.invalidText(root.bccList) === ""
-                        anchors.bottom: parent.bottom
-                        width: parent.width
-                        height: 1
-                        color: root.sepColor
-                    }
-                    RowLayout {
-                        id: bccRow
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.verticalCenter: parent.verticalCenter
-                        height: Math.max(40, implicitHeight)
-                        spacing: 0
-                        QQC.Label {
-                            Layout.preferredWidth: 72
-                            Layout.alignment: Qt.AlignTop
-                            Layout.topMargin: 11
-                            leftPadding: 16
-                            rightPadding: 0
-                            text: qsTr("Bcc")
-                            textFormat: Text.PlainText
-                            color: root.dimColor
-                            elide: Text.ElideRight
-                        }
-                        Item {
-                            Layout.fillWidth: true
-                            Layout.rightMargin: root.narrow ? 10 : 12
-                            Layout.preferredHeight: Math.max(40, bccFlow.implicitHeight + (root.narrow ? 8 : 0))
-                            MouseArea {
-                                anchors.fill: parent
-                                acceptedButtons: Qt.LeftButton
-                                onClicked: bccInput.forceActiveFocus()
-                            }
-                            Flow {
-                                id: bccFlow
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.verticalCenter: parent.verticalCenter
-                                spacing: 5
-                                Repeater {
-                                    model: root.bccList
-                                    Kirigami.Chip {
-                                        id: bccChip
-                                        required property int index
-                                        required property var modelData
-                                        property bool invalid: !modelData.valid
-                                        property string chipText: root.recipientDisplay(modelData)
-                                        text: chipText
-                                        closable: true
-                                        implicitHeight: 22
-                                        leftPadding: 7
-                                        rightPadding: 5
-                                        topPadding: 0
-                                        bottomPadding: 0
-                                        font.pixelSize: 12
-                                        implicitWidth: implicitContentWidth + leftPadding + rightPadding
-                                        onRemoved: root.removeRecipient("bcc", index)
-                                        background: Rectangle {
-                                            color: root.buttonColor
-                                            border.width: 1
-                                            border.color: root.buttonBorderColor
-                                            radius: 4
-                                        }
-                                        contentItem: RowLayout {
-                                            spacing: 5
-                                            Kirigami.Icon {
-                                                visible: bccChip.invalid
-                                                source: "dialog-warning"
-                                                isMask: true
-                                                color: root.negativeColor
-                                                Layout.preferredWidth: 13
-                                                Layout.preferredHeight: 13
-                                                Layout.alignment: Qt.AlignVCenter
-                                            }
-                                            QQC.Label {
-                                                text: bccChip.chipText
-                                                font.pixelSize: 12
-                                                color: root.textColor
-                                                textFormat: Text.PlainText
-                                                elide: Text.ElideRight
-                                                Layout.preferredWidth: Math.min(implicitWidth, 150)
-                                                Layout.alignment: Qt.AlignVCenter
-                                            }
-                                            QQC.ToolButton {
-                                                Layout.preferredWidth: 14
-                                                Layout.preferredHeight: 14
-                                                Layout.alignment: Qt.AlignVCenter
-                                                implicitWidth: 14
-                                                implicitHeight: 14
-                                                padding: 0
-                                                display: QQC.ToolButton.IconOnly
-                                                icon.name: "dialog-close"
-                                                icon.width: 11
-                                                icon.height: 11
-                                                background: Item {}
-                                                Accessible.name: qsTr("Remove %1").arg(bccChip.chipText)
-                                                onClicked: bccChip.removed()
-                                            }
-                                        }
-                                    }
-                                }
-                                QQC.TextField {
-                                    id: bccInput
-                                    objectName: "composeBccInput"
-                                    width: root.bccList.length === 0 ? Math.max(120, contentWidth + 14) : (bccInput.text.length > 0 ? Math.max(56, contentWidth + 14) : 6)
-                                    height: 24
-                                    padding: 0
-                                    leftPadding: 0
-                                    rightPadding: 0
-                                    topPadding: 0
-                                    bottomPadding: 0
-                                    color: root.textColor
-                                    selectByMouse: true
-                                    background: Item {}
-                                    onEditingFinished: root.commitInput("bcc")
-                                    Keys.onPressed: event => {
-                                        if (event.key === Qt.Key_Comma || event.key === Qt.Key_Semicolon) {
-                                            root.commitInput("bcc")
-                                            event.accepted = true
-                                        } else if (event.key === Qt.Key_Space && bccInput.text.indexOf("@") >= 0) {
-                                            root.commitInput("bcc")
-                                            event.accepted = true
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Invalid recipient error under Bcc
-                Item {
-                    width: parent.width
-                    visible: root.showBcc && root.invalidText(root.bccList) !== ""
-                    height: visible ? bccErrorLayout.implicitHeight + 12 : 0
-                    RowLayout {
-                        id: bccErrorLayout
-                        x: 72
-                        width: parent.width - 72 - (root.narrow ? 10 : 12)
-                        anchors.top: parent.top
-                        spacing: 6
-                        Kirigami.Icon {
-                            source: "dialog-warning"
-                            isMask: true
-                            color: root.negativeColor
-                            Layout.preferredWidth: 15
-                            Layout.preferredHeight: 15
-                            Layout.alignment: Qt.AlignTop
-                        }
-                        QQC.Label {
-                            Layout.fillWidth: true
-                            text: root.recipientError(root.invalidText(root.bccList))
-                            textFormat: Text.PlainText
-                            color: root.negativeColor
-                            font.pixelSize: 12
-                            wrapMode: Text.Wrap
-                        }
-                    }
-                    Rectangle {
-                        anchors.bottom: parent.bottom
-                        width: parent.width
-                        height: 1
-                        color: root.sepColor
-                    }
-                }
-
-                // Subject
-                Item {
-                    width: parent.width
-                    height: 40
-                    RowLayout {
-                        anchors.fill: parent
-                        spacing: 0
-                        QQC.Label {
-                            Layout.preferredWidth: 72
-                            Layout.preferredHeight: 40
-                            leftPadding: 16
-                            rightPadding: 0
-                            text: qsTr("Subject")
-                            textFormat: Text.PlainText
-                            color: root.dimColor
-                            verticalAlignment: Text.AlignVCenter
-                            elide: Text.ElideRight
-                        }
-                        QQC.TextField {
-                            id: subjectField
-                            objectName: "composeSubject"
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-                            Layout.rightMargin: root.narrow ? 10 : 12
-                            padding: 0
-                            leftPadding: 0
-                            rightPadding: 0
-                            topPadding: 0
-                            bottomPadding: 0
-                            verticalAlignment: TextInput.AlignVCenter
-                            color: root.textColor
-                            placeholderTextColor: root.dimColor
-                            selectByMouse: true
-                            background: Item {}
-                            onTextChanged: {
-                                if (root.ready && !root.loading)
-                                    root.scheduleSave()
-                            }
-                        }
-                    }
-                }
             }
         }
         Rectangle {
@@ -1778,16 +1815,21 @@ Item {
             visible: root.oversize
             type: Kirigami.MessageType.Error
             position: Kirigami.InlineMessage.Position.Header
-            font.pixelSize: 12
+            icon.name: "dialog-warning"
+            icon.color: root.negativeColor
             text: qsTr("Attachments add up to <b>%1</b>. Gmail rejects messages over 25 MB.").arg(root.formatBytes(root.attachmentTotalBytes))
-            actions: [
-                Kirigami.Action {
-                    text: root.offenderIndex >= 0 && root.offenderIndex < root.attachments.length
-                        ? qsTr("Remove %1").arg(root.attachments[root.offenderIndex].name)
-                        : qsTr("Remove Attachment")
-                    onTriggered: root.removeAttachment(root.offenderIndex)
-                }
-            ]
+            // Keep the action column reserved while the message reflows during a resize.
+            rightPadding: removeOffender.implicitWidth + Kirigami.Units.largeSpacing
+            QQC.Button {
+                id: removeOffender
+                anchors.right: parent.right
+                anchors.rightMargin: Kirigami.Units.smallSpacing
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.offenderIndex >= 0 && root.offenderIndex < root.attachments.length
+                    ? qsTr("Remove %1").arg(root.attachments[root.offenderIndex].name)
+                    : qsTr("Remove Attachment")
+                onClicked: root.removeAttachment(root.offenderIndex)
+            }
         }
 
         // Formatting toolbar
@@ -2000,7 +2042,13 @@ Item {
                     color: root.textColor
                     selectionColor: root.highlightColor
                     selectedTextColor: root.highlightedTextColor
-                    placeholderText: qsTr("Write your message…")
+                    // The empty body is a zero-width space (see plainToHtml), so draw the placeholder here.
+                    QQC.Label {
+                        visible: editor.length === 0 || (editor.length === 1 && editor.getText(0, 1) === "\u200b")
+                        text: qsTr("Write your message…")
+                        color: root.dimColor
+                        font: editor.font
+                    }
                     background: Rectangle { color: "transparent" }
                     onTextChanged: {
                         if (root.ready && !root.loading)
@@ -2068,9 +2116,14 @@ Item {
                                     implicitHeight: 14
                                     padding: 0
                                     display: QQC.ToolButton.IconOnly
-                                    icon.name: "dialog-close"
-                                    icon.width: 11
-                                    icon.height: 11
+                                    opacity: 0.7
+                                    contentItem: Kirigami.Icon {
+                                        source: "window-close"
+                                        isMask: true
+                                        color: root.textColor
+                                        implicitWidth: 11
+                                        implicitHeight: 11
+                                    }
                                     background: Item {}
                                     Accessible.name: qsTr("Remove %1").arg(attachmentChip.modelData.name)
                                     onClicked: root.removeAttachment(attachmentChip.index)
@@ -2226,7 +2279,7 @@ Item {
         onAboutToShow: currentIndex = 0
         QQC.MenuItem {
             text: qsTr("Send Later…")
-            icon.name: "chronometer"
+            icon.name: "clock"
             onTriggered: root.presentScheduleDialog()
         }
         QQC.MenuItem {
