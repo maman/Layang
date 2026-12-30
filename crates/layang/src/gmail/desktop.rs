@@ -54,6 +54,12 @@ mod ffi {
         #[qinvokable]
         fn search(self: &Mailbox, query: &QString);
         #[qinvokable]
+        fn preview(self: Pin<&mut Mailbox>, account: i64, query: &QString) -> u64;
+        #[qinvokable]
+        fn cancel_preview(self: Pin<&mut Mailbox>, id: u64);
+        #[qsignal]
+        fn preview_ready(self: Pin<&mut Mailbox>, id: u64, json: &QString);
+        #[qinvokable]
         fn load_more(self: &Mailbox);
         #[qinvokable]
         fn suggest(self: &Mailbox, prefix: &QString, account: i64);
@@ -81,6 +87,7 @@ enum Command {
     Folder(String, i64, u64),
     Rename(AccountKey, String),
     Search(String, u64),
+    Preview(AccountKey, Preview),
     LoadMore(u64),
     Suggest(String, AccountKey),
     Rsvp(AccountKey, String, String, i64),
@@ -112,6 +119,8 @@ enum Command {
 pub struct MailboxRust {
     auth: Option<oauth::Cancellation>,
     commands: Option<mpsc::Sender<Command>>,
+    preview_id: u64,
+    previews: BTreeMap<u64, Arc<()>>,
     view: Arc<AtomicU64>,
     selection: Arc<AtomicU64>,
     document: Option<(String, QString)>,
@@ -151,6 +160,18 @@ impl ffi::Mailbox {
         self.selection.fetch_add(1, Ordering::Relaxed);
         let view = self.view.fetch_add(1, Ordering::Relaxed) + 1;
         self.send(Command::Search(query.to_string(), view));
+    }
+    fn preview(mut self: Pin<&mut Self>, account: i64, query: &QString) -> u64 {
+        let id = self.preview_id + 1;
+        self.as_mut().rust_mut().preview_id = id;
+        let active = Arc::new(());
+        let preview = Preview { id, query: query.to_string(), active: Arc::downgrade(&active) };
+        self.as_mut().rust_mut().previews.insert(id, active);
+        self.send(Command::Preview(AccountKey(account), preview));
+        id
+    }
+    fn cancel_preview(self: Pin<&mut Self>, id: u64) {
+        self.rust_mut().previews.remove(&id);
     }
     fn load_more(&self) {
         self.send(Command::LoadMore(self.view.load(Ordering::Relaxed)));
@@ -344,11 +365,70 @@ fn deliver(
     });
 }
 
+struct Preview {
+    id: u64,
+    query: String,
+    active: std::sync::Weak<()>,
+}
+
+impl Preview {
+    fn start(self, ui: &Ui, cache: &Cache, account: AccountKey) {
+        if self.active.strong_count() == 0 {
+            return;
+        }
+        let rows = cache.reader.search(&[account], &self.query, 1001).ok().flatten().unwrap_or_default();
+        let worker = cache.workers.get(&account).filter(|_| !cache.offline.contains(&account));
+        let state = if worker.is_some() { "pending" } else { "offline" };
+        self.deliver(ui, state, &rows, rows.len().min(1000), rows.len() > 1000);
+        if let Some((tx, _)) = worker
+            && let Err(mpsc::SendError(Network::Preview(p))) = tx.send(Network::Preview(self))
+        {
+            p.deliver(ui, "failed", &[], 0, false);
+        }
+    }
+
+    fn check_gmail(&self, ui: &Ui, session: &mut Session) {
+        let result = sync::filter_preview(session.account, &self.query, &session.reader, &session.store, &mut |req| {
+            if self.active.strong_count() == 0 {
+                return Err(ApiError::Transient);
+            }
+            session.gmail.fetch(req)
+        });
+        match result {
+            Ok((rows, count, more)) => self.deliver(ui, "gmail", &rows, count, more),
+            Err(_) => self.deliver(ui, "failed", &[], 0, false),
+        }
+    }
+
+    fn deliver(&self, ui: &Ui, state: &'static str, rows: &[ThreadRow], count: usize, more: bool) {
+        let id = self.id;
+        let rows: Vec<_> = rows
+            .iter()
+            .take(3)
+            .map(|t| {
+                let from = t.participants.split(',').next().unwrap_or_default();
+                let from = from.split_once('<').map_or(from, |(name, _)| name).trim();
+                json!({"from":from,"subject":t.subject,"time":t.time})
+            })
+            .collect();
+        let result = json!({"state":state,"rows":rows,"count":count,"more":more});
+        let _ = ui.queue(move |mut mail| {
+            if mail.previews.contains_key(&id) {
+                if state != "pending" {
+                    mail.as_mut().cancel_preview(id);
+                }
+                mail.preview_ready(id, &QString::from(result.to_string()));
+            }
+        });
+    }
+}
+
 enum Network {
     SignedIn,
     RsvpDue,
     Fetch(String, u64),
     Search(String, u64, Option<String>),
+    Preview(Preview),
     Refresh,
     Flush,
 }
@@ -682,6 +762,10 @@ impl Cache {
             }
             Command::Rsvp(account, id, answer, undo) => return self.rsvp(ui, account, &id, &answer, undo),
             Command::Suggest(prefix, account) => return self.suggest(ui, &prefix, account),
+            Command::Preview(account, preview) => {
+                preview.start(ui, self, account);
+                return Ok(());
+            }
             Command::Search(query, view) => {
                 self.view = view;
                 self.label = format!("~search:{query}");
@@ -1153,8 +1237,12 @@ fn fixture_network(ui: &Ui, account: AccountKey, rx: &mpsc::Receiver<Network>, s
         _ => status(ui, account, "ok"),
     }
     while let Ok(event) = rx.recv() {
-        if matches!(event, Network::Refresh) {
-            let _ = ui.queue(|mail| mail.send(Command::Reload));
+        match event {
+            Network::Refresh => {
+                let _ = ui.queue(|mail| mail.send(Command::Reload));
+            }
+            Network::Preview(p) => p.deliver(ui, "failed", &[], 0, false),
+            _ => (),
         }
     }
 }
@@ -1191,6 +1279,10 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
                     .and_then(|()| session.reader.body(account, &id).ok().flatten());
                 deliver(ui, &session.reader, account, id, generation, body);
                 false
+            }
+            Ok(Network::Preview(p)) => {
+                p.check_gmail(ui, &mut session);
+                continue;
             }
             Ok(Network::Search(query, generation, token)) => {
                 let current = || view.load(Ordering::Relaxed) == generation;

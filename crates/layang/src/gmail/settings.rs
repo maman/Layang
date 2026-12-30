@@ -25,11 +25,11 @@ mod ffi {
         #[qinvokable]
         fn filters(self: &GmailSettings, account: i64) -> QString;
         #[qinvokable]
+        fn filter_criteria(self: &GmailSettings, query: &QString) -> QString;
+        #[qinvokable]
         fn forwarding(self: &GmailSettings, account: i64) -> QString;
         #[qinvokable]
         fn signatures(self: &GmailSettings, account: i64) -> QString;
-        #[qinvokable]
-        fn preview(self: &GmailSettings, account: i64, query: &QString) -> QString;
         #[qinvokable]
         fn inbox_threads_from(self: &GmailSettings, account: i64, address: &QString, thread: i64) -> i64;
     }
@@ -50,6 +50,10 @@ impl ffi::GmailSettings {
     /// The account's Gmail filters as a JSON array of filter resources.
     fn filters(&self, account: i64) -> QString {
         QString::from(&setting(account, "filters").to_string())
+    }
+
+    fn filter_criteria(&self, query: &QString) -> QString {
+        QString::from(engine::search::filter_criteria(&query.to_string()).to_string())
     }
 
     /// The account's accepted forwarding addresses as a JSON array of `{email, name}`,
@@ -82,28 +86,6 @@ impl ffi::GmailSettings {
             })
             .collect();
         QString::from(&Value::Object(signatures).to_string())
-    }
-
-    /// Up to three cached conversations matching a Gmail search and how many match,
-    /// as `{count, rows: [{from, subject, time}]}`; count is -1 when only Gmail can answer.
-    fn preview(&self, account: i64, query: &QString) -> QString {
-        let rows = reader().and_then(|r| r.search(&[AccountKey(account)], &query.to_string(), 1000).ok().flatten());
-        let preview = rows.map_or_else(
-            || json!({ "count": -1, "rows": [] }),
-            |rows| {
-                let first: Vec<Value> = rows
-                    .iter()
-                    .take(3)
-                    .map(|t| {
-                        let from = t.participants.split(',').next().unwrap_or_default();
-                        let from = from.split_once('<').map_or(from, |(name, _)| name).trim();
-                        json!({ "from": from, "subject": t.subject, "time": t.time })
-                    })
-                    .collect();
-                json!({ "count": rows.len(), "rows": first })
-            },
-        );
-        QString::from(&preview.to_string())
     }
 
     /// Inbox conversations with a message from `address`, other than `thread`.

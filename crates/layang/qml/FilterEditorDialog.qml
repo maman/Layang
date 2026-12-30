@@ -11,6 +11,9 @@ Kirigami.Dialog {
     property var labels: []
     property var preview: []
     property int previewCount: -1
+    property double previewId: 0
+    property string previewState: ""
+    property bool previewMore: false
     property bool busy: false
     property string errorText: ""
     property string acceptText: filterId ? qsTr("Save") : qsTr("Create Filter")
@@ -103,15 +106,24 @@ Kirigami.Dialog {
         category = categoryId ? categories[categoryId] : qsTr("Updates")
         forward = !!a.forward
         forwardTo = a.forward || ""
+        preview = data.searchRows ?? []
         open()
     }
 
     readonly property string previewTitle: {
         if (previewCount < 0)
             return qsTr("Preview")
-        if (previewCount === 1)
-            return qsTr("Preview: 1 matching conversation")
-        return qsTr("Preview: %1 matching conversations").arg(previewCount)
+        if (previewState === "pending" && !previewCount)
+            return qsTr("Preview: Searching Gmail…")
+        const matches = previewMore ? qsTr("%1+ matching conversations").arg(previewCount)
+                      : previewCount === 1 ? qsTr("1 matching conversation")
+                      : previewCount ? qsTr("%1 matching conversations").arg(previewCount)
+                      : qsTr("No matching conversations")
+        if (previewState === "pending")
+            return qsTr("Preview: %1 · Searching Gmail…").arg(matches)
+        if (previewState === "failed" || previewState === "offline")
+            return qsTr("Preview: %1 on this computer").arg(matches)
+        return qsTr("Preview: %1").arg(matches)
     }
 
     function criteriaData() {
@@ -178,15 +190,15 @@ Kirigami.Dialog {
         })
     }
 
-    // The criteria as a Gmail search, which the local cache answers for the preview.
+    // Keep Gmail operators and quoted phrases in the two free-form query fields.
     function gmailQuery() {
         const quote = text => '"' + text.trim().replace(/"/g, "") + '"'
         const parts = []
         if (fromText.trim()) parts.push("from:" + quote(fromText))
         if (toText.trim()) parts.push("to:" + quote(toText))
         if (subjectText.trim()) parts.push("subject:" + quote(subjectText))
-        if (hasWords.trim()) parts.push(quote(hasWords))
-        if (doesNotHave.trim()) parts.push("-" + quote(doesNotHave))
+        if (hasWords.trim()) parts.push(hasWords.trim())
+        if (doesNotHave.trim()) parts.push("-(" + doesNotHave.trim() + ")")
         if (hasAttachment) parts.push("has:attachment")
         return parts.join(" ")
     }
@@ -203,11 +215,21 @@ Kirigami.Dialog {
         return Qt.formatDate(date, now - date < 604800000 ? "ddd" : "d MMM")
     }
 
+    function clearPreview() {
+        if (previewId) mailbox.cancel_preview(previewId)
+        previewId = 0
+        previewState = ""
+        previewCount = -1
+        previewMore = false
+        preview = []
+    }
+
     function criteriaChanged() {
+        clearPreview()
         previewTimer.restart()
     }
 
-    title: filterId ? qsTr("Edit Filter") : qsTr("New Filter")
+    title: filterId ? qsTr("Edit Filter") : original.searchQuery ? qsTr("New Filter · %1").arg(accountEmail) : qsTr("New Filter")
     preferredWidth: 720
     showCloseButton: false
     closePolicy: QQC2.Popup.CloseOnEscape
@@ -236,7 +258,10 @@ Kirigami.Dialog {
             forwardTo: forwardTo
         }
         loadFields()
-        previewTimer.restart()
+        if (original.searchQuery)
+            previewId = mailbox.preview(Number(account), original.searchQuery)
+        else
+            previewTimer.restart()
     }
 
     onRejected: {
@@ -263,6 +288,7 @@ Kirigami.Dialog {
 
     onClosed: {
         previewTimer.stop()
+        clearPreview()
         _snapshot = null
     }
 
@@ -525,19 +551,20 @@ Kirigami.Dialog {
 
             SectionTitle {
                 text: root.previewTitle
+                searching: root.previewState === "pending"
                 separator: false
-                implicitHeight: 36
+                implicitHeight: root.compact ? 48 : 36
             }
 
             Repeater {
-                model: root.preview ? root.preview.slice(0, 3) : []
+                model: root.preview
 
                 Rectangle {
                     id: previewRow
                     required property var modelData
                     required property int index
                     Layout.fillWidth: true
-                    implicitHeight: 39
+                    implicitHeight: root.previewRowHeight
                     color: "transparent"
 
                     Rectangle {
@@ -575,6 +602,11 @@ Kirigami.Dialog {
                         }
                     }
                 }
+            }
+
+            Item {
+                // Keep the focused field still as the cache and Gmail return different row counts.
+                implicitHeight: (3 - root.preview.length) * root.previewRowHeight
             }
 
             Kirigami.InlineMessage {
@@ -632,16 +664,29 @@ Kirigami.Dialog {
         }
     }
 
+    readonly property int previewRowHeight: 39
+
     Timer {
         id: previewTimer
         interval: 250
         onTriggered: {
-            if (!root.opened)
-                return
-            const result = root.hasCriteria ? JSON.parse(gmailSettings.preview(Number(root.account), root.gmailQuery()))
-                : {count: -1, rows: []}
-            root.preview = result.rows
-            root.previewCount = result.count
+            if (root.opened && root.hasCriteria)
+                root.previewId = mailbox.preview(Number(root.account), root.gmailQuery())
+        }
+    }
+
+    Connections {
+        target: mailbox
+        function onPreview_ready(id, json) {
+            if (id !== root.previewId) return
+            const result = JSON.parse(json)
+            root.previewState = result.state
+            if (result.state !== "failed") {
+                root.preview = result.rows
+                root.previewCount = result.count
+                root.previewMore = result.more
+            }
+            if (result.state !== "pending") root.previewId = 0
         }
     }
 
@@ -665,19 +710,29 @@ Kirigami.Dialog {
         id: sectionTitle
         property alias text: titleLabel.text
         property bool separator: true
+        property bool searching: false
 
         Layout.fillWidth: true
         implicitHeight: 35
-        color: "transparent"
+        color: root.compact && separator ? Qt.darker(body.color, body.color.hslLightness > 0.5 ? 1.05 : 1.18) : "transparent"
+
+        Spinner {
+            x: 18
+            anchors.verticalCenter: parent.verticalCenter
+            running: sectionTitle.searching
+            visible: running
+        }
 
         QQC2.Label {
             id: titleLabel
-            x: 18
-            width: parent.width - 36
+            x: sectionTitle.searching ? 42 : 18
+            width: parent.width - x - 18
             anchors.verticalCenter: parent.verticalCenter
             font.bold: true
             font.pixelSize: 13
             color: Kirigami.Theme.disabledTextColor
+            wrapMode: Text.WordWrap
+            maximumLineCount: root.compact && !sectionTitle.separator ? 2 : 1
             elide: Text.ElideRight
         }
 
@@ -810,8 +865,6 @@ Kirigami.Dialog {
     // Forward to (screens 64 and 65): only addresses Gmail has accepted, then a
     // link to Gmail's Forwarding settings, because the API can't add one.
     component ForwardRow: Rectangle {
-        id: forwardRow
-
         property alias checked: forwardBox.checked
 
         Layout.fillWidth: true
@@ -821,7 +874,7 @@ Kirigami.Dialog {
         RowLayout {
             id: forwardLayout
             x: 18
-            y: Math.round((forwardRow.height - height) / 2)
+            y: Math.round((parent.height - height) / 2)
             width: parent.width - 36
             spacing: 12
 

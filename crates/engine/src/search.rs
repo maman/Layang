@@ -94,6 +94,68 @@ fn lex(raw: &str) -> Option<Vec<Token>> {
     Some(tokens)
 }
 
+/// Split simple conjunctions into Gmail filter fields. Moving a term out of an
+/// alternative or grouping can change which messages the filter acts on.
+#[must_use]
+pub fn filter_criteria(raw: &str) -> serde_json::Value {
+    let fallback = || serde_json::json!({"query": raw});
+    let Some(tokens) = lex(raw) else { return fallback() };
+    if raw.contains('\\') {
+        return fallback();
+    }
+    let mut criteria = serde_json::json!({});
+    let mut words = Vec::new();
+    let mut tokens = tokens.into_iter();
+    while let Some(token) = tokens.next() {
+        let (field, value) = match token {
+            Token::Word(word) if word.eq_ignore_ascii_case("has:attachment") => {
+                criteria["hasAttachment"] = true.into();
+                continue;
+            }
+            Token::Word(word) => {
+                if matches!(word.as_str(), "AND" | "AROUND") {
+                    return fallback();
+                }
+                let Some((key, value)) = word.split_once(':') else {
+                    words.push(word);
+                    continue;
+                };
+                let field = match key.to_ascii_lowercase().as_str() {
+                    "from" => "from",
+                    "to" => "to",
+                    "subject" => "subject",
+                    _ => return fallback(),
+                };
+                let value = if value.is_empty() {
+                    let Some(Token::Phrase(s)) = tokens.next() else { return fallback() };
+                    s
+                } else {
+                    value.to_owned()
+                };
+                (field, value)
+            }
+            Token::Minus => match tokens.next() {
+                Some(Token::Word(s)) if !s.contains(':') => ("negatedQuery", s),
+                Some(Token::Phrase(s)) => ("negatedQuery", format!("\"{s}\"")),
+                _ => return fallback(),
+            },
+            Token::Phrase(s) => {
+                words.push(format!("\"{s}\""));
+                continue;
+            }
+            _ => return fallback(),
+        };
+        if value.trim().is_empty() || !criteria[field].is_null() {
+            return fallback();
+        }
+        criteria[field] = value.into();
+    }
+    if !words.is_empty() {
+        criteria["query"] = words.join(" ").into();
+    }
+    criteria
+}
+
 struct Parser {
     tokens: std::iter::Peekable<std::vec::IntoIter<Token>>,
     anywhere: bool,
@@ -516,6 +578,25 @@ pub fn to_sql(q: &Query, accounts: usize) -> (String, Vec<Value>) {
 mod tests {
     use super::*;
     use rusqlite::{Connection, params_from_iter};
+
+    #[test]
+    fn filters_preserve_search_meaning() {
+        assert_eq!(
+            filter_criteria(r#"from:github.com to:me subject:"pull request" has:attachment -merged review"#),
+            serde_json::json!({"from":"github.com","to":"me","subject":"pull request","hasAttachment":true,"negatedQuery":"merged","query":"review"})
+        );
+        for raw in [
+            "from:a OR from:b",
+            "{from:a to:b}",
+            "subject:(a b)",
+            "from:a from:b",
+            "-a -b",
+            "from:a is:unread",
+            "subject:\"unfinished",
+        ] {
+            assert_eq!(filter_criteria(raw), serde_json::json!({"query":raw}));
+        }
+    }
 
     #[test]
     fn scopes_and_normalization() {

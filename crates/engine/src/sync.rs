@@ -224,9 +224,10 @@ impl Request {
             ),
             Request::ThreadGet { id } => format!("threads/{id}?{METADATA}&fields=messages({MESSAGE_FIELDS})"),
             Request::MessagesList { filter, page_token } => format!(
-                "messages?includeSpamTrash={}&maxResults={}&fields=messages(id),nextPageToken{}{}",
+                "messages?includeSpamTrash={}&maxResults={}&fields=messages({}),nextPageToken{}{}",
                 !matches!(filter, Some(Filter::Query(q)) if !crate::search::include_spam_trash(q)),
                 if matches!(filter, Some(Filter::Query(_))) { crate::store::SEARCH_PAGE } else { 500 },
+                if matches!(filter, Some(Filter::Query(_))) { "id,threadId" } else { "id" },
                 filter.as_ref().map_or_else(String::new, |f| format!("&{}", f.param())),
                 page(page_token.as_ref())
             ),
@@ -301,6 +302,8 @@ struct MessageWrap {
 #[derive(Deserialize)]
 struct MessageRef {
     id: String,
+    #[serde(rename = "threadId")]
+    thread_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -407,7 +410,7 @@ struct ThreadList {
 #[serde(rename_all = "camelCase")]
 struct IdPage {
     #[serde(default)]
-    messages: Vec<ThreadRef>,
+    messages: Vec<MessageRef>,
     next_page_token: Option<String>,
 }
 
@@ -840,16 +843,58 @@ pub fn server_search(
     let mut units = 0;
     let query = crate::search::normalize(query);
     let append = page_token.is_some();
-    let req = Request::MessagesList { filter: Some(Filter::Query(query.clone())), page_token };
-    let page: IdPage = decode(&get(fetch, &mut units, &req)?)?;
+    let page = search_page(&query, page_token, fetch, &mut units)?;
+    let ids = search_metadata(account, page.messages, reader, store, fetch, &mut units)?;
+    let n = ids.len();
+    store.search_hits(account, query, ids, append, page.next_page_token).map_err(SyncError::Store)?;
+    Ok((n, units))
+}
+
+/// Preview one Gmail page without replacing the main search's hits or continuation.
+pub fn filter_preview(
+    account: AccountKey,
+    query: &str,
+    reader: &crate::store::Reader,
+    store: &crate::store::Store,
+    fetch: &mut impl FnMut(&Request) -> Result<String, ApiError>,
+) -> Result<(Vec<crate::model::ThreadRow>, usize, bool), SyncError> {
+    let mut units = 0;
+    let mut page = search_page(&crate::search::normalize(query), None, fetch, &mut units)?;
+    let mut threads = BTreeSet::new();
+    page.messages.retain(|m| threads.insert(m.thread_id.clone().unwrap_or_else(|| m.id.clone())));
+    let count = page.messages.len();
+    page.messages.truncate(3);
+    let ids = search_metadata(account, page.messages, reader, store, fetch, &mut units)?;
+    let rows = reader.rows_for_messages(account, &ids).map_err(SyncError::Store)?;
+    Ok((rows, count, page.next_page_token.is_some()))
+}
+
+fn search_page(
+    query: &str,
+    page_token: Option<String>,
+    fetch: &mut impl FnMut(&Request) -> Result<String, ApiError>,
+    units: &mut u32,
+) -> Result<IdPage, SyncError> {
+    let req = Request::MessagesList { filter: Some(Filter::Query(query.to_owned())), page_token };
+    decode(&get(fetch, units, &req)?)
+}
+
+fn search_metadata(
+    account: AccountKey,
+    messages: Vec<MessageRef>,
+    reader: &crate::store::Reader,
+    store: &crate::store::Store,
+    fetch: &mut impl FnMut(&Request) -> Result<String, ApiError>,
+    units: &mut u32,
+) -> Result<Vec<String>, SyncError> {
     let mut ids = Vec::new();
     let mut changes = Vec::new();
-    for ThreadRef { id } in page.messages {
+    for MessageRef { id, .. } in messages {
         if reader.has_message(account, &id).map_err(SyncError::Store)? {
             ids.push(id);
             continue;
         }
-        match get(fetch, &mut units, &Request::MessageGet { id: id.clone() }) {
+        match get(fetch, units, &Request::MessageGet { id: id.clone() }) {
             Ok(body) => {
                 changes.push(HistoryChange::Added(Box::new(parse_message(&body)?)));
                 ids.push(id);
@@ -861,9 +906,7 @@ pub fn server_search(
     if !changes.is_empty() {
         store.apply_sync(SyncBatch { account, changes, cursor: None }).map_err(SyncError::Store)?;
     }
-    let n = ids.len();
-    store.search_hits(account, query, ids, append, page.next_page_token).map_err(SyncError::Store)?;
-    Ok((n, units))
+    Ok(ids)
 }
 
 /// What a sync run does.

@@ -1076,6 +1076,20 @@ fn search_continuation_survives_restart_and_appends_without_duplicate_threads() 
         assert_eq!(token.is_some(), count < 52);
         assert!(!page.local_more);
     }
+    let (rows, count, more) = engine::sync::filter_preview(A, query, &db.reader, db.store(), &mut |req| match req {
+        Request::MessagesList { .. } => {
+            assert!(req.path().contains("messages(id,threadId)"));
+            Ok(json!({"messages":[{"id":"1","threadId":"1"},{"id":"duplicate","threadId":"1"},
+                {"id":"2","threadId":"2"},{"id":"new","threadId":"new"},{"id":"fourth","threadId":"4"}],
+                "nextPageToken":"preview-only"})
+            .to_string())
+        }
+        Request::MessageGet { id } if id == "new" => Ok(gmail_message(id, id, 2000, &[INBOX]).1.to_string()),
+        _ => Err(ApiError::Permanent(400)),
+    })
+    .unwrap();
+    assert_eq!((count, more), (4, true));
+    assert_eq!(rows.iter().map(|r| r.subject.as_str()).collect::<Vec<_>>(), ["new", "1", "2"]);
     let first = db.reader.search_page(&[A], query, 25).unwrap();
     assert!(first.local_more && first.next.is_empty());
     db.store().clear_search_hits(A).unwrap();

@@ -107,6 +107,15 @@ Kirigami.ApplicationWindow {
         threads.reset(0, true)
         mailbox.search(text)
     }
+    function filterSearch(accountKey) {
+        const rows = (threads.pages[0] ?? []).filter(row => row.account === accountKey).slice(0, 3)
+        dialogs.open("filter", {
+            account: accountKey,
+            criteria: JSON.parse(gmailSettings.filter_criteria(query)),
+            searchQuery: query,
+            searchRows: rows.map(row => ({from: row.participants, subject: row.subject, time: row.time}))
+        })
+    }
     function activateSearch() {
         if (sidebar.modal) sidebar.close()
         if (!wideScreen || threads.multi) deselect()
@@ -575,10 +584,34 @@ Kirigami.ApplicationWindow {
                     Tool { visible: threads.multi; icon.name: "mail-mark-read"; text: qsTr("Mark as Read"); onClicked: window.change("read") }
                     Tool { visible: !window.wideScreen && !threads.multi; icon.name: "search"; text: qsTr("Search"); onClicked: window.activateSearch() }
                     Tool {
+                        id: createFilter
+                        visible: !threads.multi && !!window.query && search.text.trim() === window.query && window.accounts.length > 0
+                        text: qsTr("Create Filter…")
+                        display: QQC.AbstractButton.TextOnly
+                        onClicked: {
+                            if (!window.scope && window.accounts.length > 1) filterAccounts.open()
+                            else window.filterSearch(window.currentAccount.key)
+                        }
+                        QQC.Menu {
+                            id: filterAccounts
+                            y: createFilter.height
+                            Instantiator {
+                                model: window.accounts
+                                delegate: QQC.MenuItem {
+                                    required property var modelData
+                                    text: modelData.email
+                                    onTriggered: window.filterSearch(modelData.key)
+                                }
+                                onObjectAdded: (index, item) => filterAccounts.insertItem(index, item)
+                                onObjectRemoved: (index, item) => filterAccounts.removeItem(item)
+                            }
+                        }
+                    }
+                    Tool {
                         visible: !threads.multi
                         icon.name: "view-filter"
                         text: qsTr("Filter")
-                        display: window.wideScreen ? QQC.AbstractButton.TextBesideIcon : QQC.AbstractButton.IconOnly
+                        display: window.wideScreen && !createFilter.visible ? QQC.AbstractButton.TextBesideIcon : QQC.AbstractButton.IconOnly
                         onClicked: operators.open()
                     }
                     Tool {
