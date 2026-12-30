@@ -23,6 +23,12 @@ fn main() {
         for module in ["KCoreAddons", "KConfig", "KConfigGui"] {
             builder = builder.include_dir(format!("/usr/include/KF6/{module}"));
         }
-        builder.file("src/gmail/desktop.rs").qrc("mail.qrc").include_dir("src").cpp_file("src/shell.cpp").build();
+        builder
+            .file("src/gmail/desktop.rs")
+            .file("src/gmail/settings.rs")
+            .qrc("mail.qrc")
+            .include_dir("src")
+            .cpp_file("src/shell.cpp")
+            .build();
     }
 }

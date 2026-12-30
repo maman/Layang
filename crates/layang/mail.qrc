@@ -4,6 +4,13 @@
     <file>qml/Onboarding.qml</file>
     <file>qml/OnboardingProgress.qml</file>
     <file>qml/Spinner.qml</file>
+    <file>qml/OnboardingDialog.qml</file>
+    <file>qml/OnboardingButton.qml</file>
+    <file>qml/OnboardingFooter.qml</file>
+    <file>qml/AccountWaitingDialog.qml</file>
+    <file>qml/AccountDeniedDialog.qml</file>
+    <file>qml/AccountReauthDialog.qml</file>
+    <file>qml/AccountRemoveDialog.qml</file>
     <file>qml/OnboardingWarningIcon.svg</file>
     <file>qml/Layang16.svg</file>
     <file>qml/Sidebar.qml</file>
@@ -37,8 +44,10 @@
     <file>qml/SettingsNotificationsPage.qml</file>
     <file>qml/SettingsSyncPage.qml</file>
     <file>qml/SettingsDriveDialog.qml</file>
-    <file>qml/SettingsFilterDialog.qml</file>
-    <file>qml/SettingsSignatureDialog.qml</file>
+    <file>qml/FilterEditorDialog.qml</file>
+    <file>qml/SignatureEditorDialog.qml</file>
+    <file>qml/SettingsFiltersPage.qml</file>
+    <file>qml/SettingsSignaturesPage.qml</file>
     <file>qml/SettingsAboutPage.qml</file>
     <file>qml/SettingsAboutWindow.qml</file>
     <file>qml/ComposeWindow.qml</file>

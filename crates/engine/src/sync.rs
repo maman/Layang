@@ -153,6 +153,14 @@ pub enum Request {
         id: String,
         change: LabelChange,
     },
+    /// `spec` is the filter resource without its id.
+    FilterCreate {
+        spec: String,
+    },
+    /// Sent as HTTP DELETE; the transport doesn't send it yet.
+    FilterDelete {
+        id: String,
+    },
 }
 
 /// Base of every Gmail API path.
@@ -172,7 +180,10 @@ impl Request {
         match self {
             Request::Profile | Request::LabelsList | Request::SendAsList | Request::ForwardingAddresses => 1,
             Request::HistoryList { .. } => 2,
-            Request::MessagesList { .. } | Request::CreateForwardingFilter { .. } => 5,
+            Request::MessagesList { .. }
+            | Request::CreateForwardingFilter { .. }
+            | Request::FilterCreate { .. }
+            | Request::FilterDelete { .. } => 5,
             Request::ThreadsList { .. } | Request::ThreadModify { .. } => 10,
             Request::MessageGet { .. } | Request::AttachmentGet { .. } => 20,
             Request::ThreadGet { .. } => 40,
@@ -223,6 +234,8 @@ impl Request {
             Request::MessageFull { id } => format!("messages/{id}?format=full&fields=id,payload"),
             Request::AttachmentGet { msg, id } => format!("messages/{msg}/attachments/{id}?fields=data"),
             Request::ThreadModify { id, .. } => format!("threads/{id}/modify?fields=id"),
+            Request::FilterCreate { .. } => "settings/filters".to_owned(),
+            Request::FilterDelete { id } => format!("settings/filters/{id}"),
         }
     }
 
@@ -248,6 +261,7 @@ impl Request {
             Request::ThreadModify { change, .. } => {
                 Some(serde_json::json!({ "addLabelIds": change.add, "removeLabelIds": change.remove }).to_string())
             }
+            Request::FilterCreate { spec } => Some(spec.clone()),
             _ => None,
         }
     }

@@ -38,6 +38,8 @@ Kirigami.ApplicationWindow {
         { id: "general", title: qsTr("General"), icon: "configure" },
         { id: "accounts", title: qsTr("Accounts"), icon: "user" },
         { id: "composing", title: qsTr("Composing"), icon: "document-edit" },
+        { id: "filters", title: qsTr("Filters"), icon: "view-filter" },
+        { id: "signatures", title: qsTr("Signatures"), icon: "document-edit" },
         { id: "notifications", title: qsTr("Notifications"), icon: "notifications" },
         { id: "sync", title: qsTr("Storage and Sync"), icon: "folder-sync" }
     ]
@@ -346,6 +348,27 @@ Kirigami.ApplicationWindow {
                                 onAction: (name, data) => settingsWindow.action(name, data)
                             }
 
+                            SettingsFiltersPage {
+                                id: filtersPage
+                                narrow: settingsWindow.narrow
+                                accounts: settingsWindow.accounts
+                                onEditRequested: (owner, filter) => filterEditor.openFor(owner, filter)
+                            }
+
+                            SettingsSignaturesPage {
+                                id: signaturesPage
+                                narrow: settingsWindow.narrow
+                                accounts: settingsWindow.accounts
+                                onEditRequested: (owner, aliases, index) => {
+                                    signatureEditor.account = owner.key
+                                    signatureEditor.sendAs = aliases
+                                    signatureEditor.currentSendAs = index
+                                    signatureEditor.signatureHtml = (signaturesPage.signatures[owner.key] ?? {})[aliases[index].email] ?? ""
+                                    signatureEditor.savedToGmail = true
+                                    signatureEditor.open()
+                                }
+                            }
+
                             SettingsNotificationsPage {
                                 id: notificationsPage
                                 narrow: settingsWindow.narrow
@@ -365,6 +388,29 @@ Kirigami.ApplicationWindow {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    FilterEditorDialog {
+        id: filterEditor
+        onAction: (name, data) => {
+            if (name === "createFilter") {
+                filtersPage.save(data)
+                filterEditor.close()
+            }
+        }
+    }
+
+    SignatureEditorDialog {
+        id: signatureEditor
+        onAction: (name, data) => {
+            if (name === "loadSignature") {
+                signatureEditor.signatureHtml = (signaturesPage.signatures[signatureEditor.account] ?? {})[data.email] ?? ""
+                signatureEditor.loadDraft()
+            } else if (name === "saveSignature") {
+                signaturesPage.setSignature(signatureEditor.account, data.email, data.html)
+                signatureEditor.close()
             }
         }
     }

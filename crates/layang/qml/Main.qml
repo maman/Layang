@@ -156,7 +156,17 @@ Kirigami.ApplicationWindow {
         case "refresh": mailbox.refresh(); break
         case "labels": case "move": mailbox.selection_labels(JSON.stringify(targets), name === "move"); break
         case "snooze": dialogs.open(name, {threads: targets}); break
-        case "unsubscribe": dialogs.open(name, {sender: reader.latestMessage()?.from, email: account}); break
+        case "unsubscribe": {
+            const message = reader.latestMessage()
+            dialogs.open(name, {sender: message?.from, address: message?.email, account: reader.row?.account,
+                thread: reader.thread, email: accounts.find(a => a.key === reader.row?.account)?.email ?? account})
+            break
+        }
+        case "filterLike": dialogs.open("filter", {account: reader.row?.account, from: reader.latestMessage()?.email}); break
+        case "edit-label": case "delete-label":
+            dialogs.owner = data.key || (currentAccount?.key ?? 0)
+            dialogs.open(name, data)
+            break
         case "archive": case "delete": case "read": case "unread": case "star": case "unstar": case "spam": case "notSpam":
             change(name); break
         default: window.showPassiveNotification(qsTr("This action is not available yet."))
@@ -174,6 +184,7 @@ Kirigami.ApplicationWindow {
         id: dialogs
         property int owner: 0
         folders: window.accounts.find(a => a.key === owner)?.labels ?? []
+        accounts: window.accounts
         onAction: (name, data) => {
             switch (name) {
             case "labels":
@@ -764,6 +775,7 @@ Kirigami.ApplicationWindow {
                             QQC.MenuItem { visible: !unread.visible; text: qsTr("Mark as Unread"); onTriggered: window.change("unread") }
                             QQC.MenuItem { text: qsTr("Move To…"); onTriggered: window.command("move") }
                             QQC.MenuItem { visible: !reader.spam; text: qsTr("Report Spam"); onTriggered: window.change("spam") }
+                            QQC.MenuItem { text: qsTr("Filter Messages Like These…"); onTriggered: window.command("filterLike") }
                         }
                     }
                 }

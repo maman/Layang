@@ -32,6 +32,8 @@ mod watch;
 
 #[cfg(feature = "desktop")]
 pub mod desktop;
+#[cfg(feature = "desktop")]
+pub mod settings;
 
 const ACCOUNT: AccountKey = AccountKey(1);
 

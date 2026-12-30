@@ -259,7 +259,7 @@ Kirigami.Dialog {
             Layout.leftMargin: 18
             Layout.rightMargin: 18
             Layout.bottomMargin: 12
-            implicitHeight: frameColumn.implicitHeight
+            implicitHeight: frameColumn.implicitHeight + 2
             radius: 5
             border.width: 1
             border.color: root.frameColor
@@ -270,7 +270,9 @@ Kirigami.Dialog {
 
             ColumnLayout {
                 id: frameColumn
-                width: parent.width
+                x: 1
+                y: 1
+                width: parent.width - 2
                 spacing: 0
 
                 Rectangle {
@@ -410,12 +412,38 @@ Kirigami.Dialog {
 
             QQC2.CheckBox {
                 id: addNewBox
+                padding: 0
+                spacing: 10
+                indicator: MailDialogsCheckIndicator {
+                    x: addNewBox.leftPadding
+                    y: Math.round((addNewBox.height - height) / 2)
+                    checkState: addNewBox.checkState
+                }
+                contentItem: QQC2.Label {
+                    leftPadding: addNewBox.indicator.width + addNewBox.spacing
+                    text: addNewBox.text
+                    textFormat: Text.PlainText
+                    verticalAlignment: Text.AlignVCenter
+                }
                 text: qsTr("Add to new messages")
                 onToggled: root._dirty = true
             }
 
             QQC2.CheckBox {
                 id: addRepliesBox
+                padding: 0
+                spacing: 10
+                indicator: MailDialogsCheckIndicator {
+                    x: addRepliesBox.leftPadding
+                    y: Math.round((addRepliesBox.height - height) / 2)
+                    checkState: addRepliesBox.checkState
+                }
+                contentItem: QQC2.Label {
+                    leftPadding: addRepliesBox.indicator.width + addRepliesBox.spacing
+                    text: addRepliesBox.text
+                    textFormat: Text.PlainText
+                    verticalAlignment: Text.AlignVCenter
+                }
                 text: qsTr("Add to replies and forwards")
                 onToggled: root._dirty = true
             }
@@ -462,9 +490,9 @@ Kirigami.Dialog {
                 }
             }
 
-            QQC2.Button {
+            MailDialogsButton {
                 text: qsTr("Save")
-                highlighted: true
+                primary: true
                 Accessible.defaultButton: true
                 enabled: !root.saving && root.sendAs.length > 0
                 onClicked: root.action("saveSignature", {
@@ -477,7 +505,7 @@ Kirigami.Dialog {
                 })
             }
 
-            QQC2.Button {
+            MailDialogsButton {
                 text: qsTr("Cancel")
                 onClicked: root.reject()
             }
