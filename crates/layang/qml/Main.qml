@@ -144,24 +144,28 @@ Kirigami.ApplicationWindow {
                 break
             }
             const composer = composeWindow.createObject(window, {localId: Date.now() + ":" + (++nextComposer), draft: {from, fromChoices: senders,
-                undoSendSeconds: preferences.undoSendSeconds}})
+                undoSendSeconds: preferences.undoSendSeconds}}) as Window
             composer.requestActivate()
             break
         }
-        case "settings": case "accounts":
+        case "settings": case "accounts": {
             settings.active = true
-            if (name === "accounts") settings.item.showPage(name)
-            else if (settings.item.narrow) settings.item.showRoot()
-            settings.item.show()
-            settings.item.raise()
-            settings.item.requestActivate()
+            const panel = settings.item as SettingsWindow
+            if (name === "accounts") panel.showPage(name)
+            else if (panel.narrow) panel.showRoot()
+            panel.show()
+            panel.raise()
+            panel.requestActivate()
             break
-        case "about":
+        }
+        case "about": {
             about.active = true
-            about.item.show()
-            about.item.raise()
-            about.item.requestActivate()
+            const panel = about.item as Window
+            panel.show()
+            panel.raise()
+            panel.requestActivate()
             break
+        }
         case "reauth": case "addAccount": case "removeAccount":
             authAccount = data.key ?? 0
             onboarding.open(name, {email: data.email, name: data.displayName})
@@ -247,6 +251,7 @@ Kirigami.ApplicationWindow {
         id: settings
         active: false
         sourceComponent: SettingsWindow {
+            id: settingsPanel
             transientParent: window
             width: Math.min(window.width, 820)
             height: Math.min(window.height, window.wideScreen ? 540 : 900)
@@ -258,13 +263,13 @@ Kirigami.ApplicationWindow {
             onAction: (name, data) => {
                 if (name === "renameAccount") mailbox.rename_account(data.account, data.name)
                 else if (name === "allowContacts") {
-                    settings.item.hide()
+                    settingsPanel.hide()
                     window.requestActivate()
                     window.authAccount = data.key
                     mailbox.signin(data.key, false)
                 }
                 else if (name === "addAccount" || name === "removeAccount") {
-                    settings.item.hide()
+                    settingsPanel.hide()
                     window.requestActivate()
                     window.command(name, data)
                 }
@@ -764,6 +769,7 @@ Kirigami.ApplicationWindow {
                     onShowSnoozed: window.navigate("~snoozed")
                 }
                 QQC.RoundButton {
+                    id: composeButton
                     visible: !window.wideScreen && !threads.multi
                     anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 16
                     action: newMessage
@@ -771,7 +777,7 @@ Kirigami.ApplicationWindow {
                     width: 52; height: 52
                     highlighted: true
                     icon.color: palette.highlightedText
-                    background: Rectangle { radius: width / 2; color: parent.down ? parent.palette.dark : parent.palette.highlight }
+                    background: Rectangle { radius: width / 2; color: composeButton.down ? composeButton.palette.dark : composeButton.palette.highlight }
                 }
             }
         }
@@ -880,7 +886,7 @@ Kirigami.ApplicationWindow {
             { title: qsTr("Manage Accounts…"), key: "", command: "accounts" },
             { title: qsTr("Configure Layang…"), key: "Ctrl+Shift+,", command: "settings" }
         ].filter(a => a.title.toLowerCase().includes(text.toLowerCase()))
-        onAccepted: currentItem?.clicked()
+        onAccepted: (currentItem as QQC.ItemDelegate)?.clicked()
         delegate: QQC.ItemDelegate {
             required property var modelData
             width: ListView.view.width
@@ -896,7 +902,7 @@ Kirigami.ApplicationWindow {
         id: operators
         searchFieldPlaceholderText: qsTr("Search Gmail operators")
         model: ["from:", "subject:", "has:attachment", "is:unread", "is:starred", "in:inbox", "before:", "after:"].filter(op => op.includes(text.toLowerCase()))
-        onAccepted: currentItem?.clicked()
+        onAccepted: (currentItem as QQC.ItemDelegate)?.clicked()
         delegate: QQC.ItemDelegate {
             required property string modelData
             width: ListView.view.width
