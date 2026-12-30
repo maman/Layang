@@ -137,10 +137,18 @@ QQC.Frame {
                     Repeater {
                         model: ["accepted", "tentative", "declined"]
                         QQC.Button {
+                            id: answer
                             required property string modelData
                             text: card.answers[modelData]
                             checked: card.event.answer === modelData && !card.event.failed
-                            highlighted: checked
+                            Rectangle {
+                                anchors.fill: parent
+                                anchors.margins: 1
+                                visible: answer.checked
+                                radius: 4
+                                color: Qt.alpha(Kirigami.Theme.highlightColor, 0.2)
+                                border.color: Kirigami.Theme.highlightColor
+                            }
                             icon.name: checked ? "dialog-ok-apply" : ""
                             onClicked: if (!checked) card.respond(modelData)
                         }
