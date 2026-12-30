@@ -21,6 +21,10 @@
 #include <QWebEngineUrlSchemeHandler>
 #include <QtWebEngineQuick/qtwebenginequickglobal.h>
 
+QString localZone() {
+    return QString::fromUtf8(QTimeZone::systemTimeZoneId());
+}
+
 QString localEventTime(const QString &value, const QString &zone, bool end) {
     if (value.isEmpty()) return {};
     if (value.size() == 8) {

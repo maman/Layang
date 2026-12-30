@@ -570,6 +570,10 @@ Item {
                 height: 54
                 focusPolicy: Qt.NoFocus
                 highlighted: index === matches.currentIndex
+                background: Rectangle {
+                    radius: 4
+                    color: person.highlighted ? Qt.alpha(Kirigami.Theme.highlightColor, 0.2) : "transparent"
+                }
                 onHoveredChanged: if (hovered) matches.currentIndex = index
                 onClicked: contacts.choose(modelData)
                 Accessible.name: modelData.name + " " + modelData.email

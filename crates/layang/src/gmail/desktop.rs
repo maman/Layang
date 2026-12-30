@@ -25,6 +25,7 @@ mod ffi {
         type QString = cxx_qt_lib::QString;
         include!("shell.h");
         fn runLayang() -> i32;
+        fn localZone() -> QString;
         fn localEventTime(value: &QString, zone: &QString, end: bool) -> QString;
     }
     extern "RustQt" {
@@ -292,6 +293,7 @@ fn invitation(reader: &Reader, account: AccountKey, id: &str) -> engine::store::
             ffi::localEventTime(&QString::from(end.as_str()), &QString::from(finish_zone.as_str()), true).to_string();
     }
     let mut data = json!(event);
+    data["localZone"] = json!(ffi::localZone().to_string());
     data["photoUrl"] = json!(reader.photo_url(account, &event.organizer)?);
     Ok(data)
 }

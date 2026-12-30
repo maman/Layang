@@ -23,7 +23,9 @@ QQC.Frame {
         if (!event.timezone || !event.start || event.start.length <= 10) return ""
         const time = event.start.slice(11, 16)
         if (time === Qt.formatTime(start, "HH:mm")) return ""
-        return qsTr("Your time · %1 for the organizer (%2)").arg(time + (event.end ? "–" + event.end.slice(11, 16) : "")).arg(event.timezone)
+        const city = zone => zone.split("/").pop().replace(/_/g, " ")
+        return qsTr("Your time (%1) · %2 for the organizer (%3)").arg(city(event.localZone))
+            .arg(time + (event.end ? "–" + event.end.slice(11, 16) : "")).arg(city(event.timezone))
     }
     function local(value) {
         return new Date(value?.length === 10 ? value + "T00:00:00" : value || NaN)
@@ -138,15 +140,17 @@ QQC.Frame {
                             required property string modelData
                             text: card.answers[modelData]
                             checked: card.event.answer === modelData && !card.event.failed
+                            highlighted: checked
                             icon.name: checked ? "dialog-ok-apply" : ""
                             onClicked: if (!checked) card.respond(modelData)
                         }
                     }
                 }
-                QQC.Label {
+                RowLayout {
                     visible: !!card.event.pending
-                    text: card.offline ? qsTr("Sends when you're back online") : qsTr("Response queued")
-                    verticalAlignment: Text.AlignVCenter; height: 32; opacity: 0.8
+                    height: 32; opacity: 0.8
+                    Kirigami.Icon { source: "clock"; implicitWidth: 16; implicitHeight: 16 }
+                    QQC.Label { text: card.offline ? qsTr("Sends when you're back online") : qsTr("Response queued") }
                 }
                 RowLayout {
                     visible: !card.choosing

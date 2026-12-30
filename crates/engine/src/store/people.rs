@@ -55,8 +55,14 @@ impl Reader {
         Ok(self
             .conn
             .prepare_cached(
-                "SELECT photo FROM people INDEXED BY people_address WHERE account_key=? AND address=?
-                 AND photo IS NOT NULL ORDER BY other,resource LIMIT 1",
+                "WITH owner(email) AS (
+                    SELECT value FROM setting WHERE key=CASE WHEN ?1=1 THEN 'email' ELSE ?1||':email' END
+                    AND EXISTS (SELECT 1 FROM setting s,json_each(s.value) a
+                        WHERE s.key=CASE WHEN ?1=1 THEN 'sendAs' ELSE ?1||':sendAs' END
+                        AND json_extract(a.value,'$.email')=?2 COLLATE NOCASE)
+                 ) SELECT photo FROM people INDEXED BY people_address WHERE account_key=?1
+                 AND address IN (?2,(SELECT email FROM owner)) AND photo IS NOT NULL
+                 ORDER BY address=(SELECT email FROM owner) DESC,other,resource LIMIT 1",
             )?
             .query_row(params![account.0, address.trim()], |row| row.get(0))
             .optional()?)
@@ -78,22 +84,25 @@ impl Reader {
         )
         SELECT b.address,coalesce((SELECT name FROM people INDEXED BY people_address
             WHERE account_key=?1 AND address=b.address AND name<>'' ORDER BY other,resource LIMIT 1),b.name,''),
-            (SELECT photo FROM people INDEXED BY people_address WHERE account_key=?1 AND address=b.address
-             AND photo IS NOT NULL ORDER BY other,resource LIMIT 1),frequency,recent FROM best b
+            frequency,recent FROM best b
         ORDER BY frequency DESC,recent DESC,b.address",
         )?;
         let pattern = prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_") + "%";
-        Ok(stmt
+        let mut rows: Vec<Suggestion> = stmt
             .query_map(params![account.0, pattern], |r| {
                 Ok(Suggestion {
                     address: r.get(0)?,
                     name: r.get(1)?,
-                    photo: r.get(2)?,
-                    frequency: r.get(3)?,
-                    recent: r.get(4)?,
+                    photo: None,
+                    frequency: r.get(2)?,
+                    recent: r.get(3)?,
                 })
             })?
-            .collect::<rusqlite::Result<_>>()?)
+            .collect::<rusqlite::Result<_>>()?;
+        for row in &mut rows {
+            row.photo = self.photo_url(account, &row.address)?;
+        }
+        Ok(rows)
     }
 }
 
