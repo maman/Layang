@@ -636,6 +636,11 @@ Kirigami.ApplicationWindow {
                 Layout.margins: 10
                 visible: !threads.multi && (window.wideScreen || window.searching || !!window.query)
                 placeholderText: qsTr("Search mail")
+                font.wordSpacing: chips.hasOperators ? 5 : 0
+                SearchChips {
+                    id: chips
+                    field: search
+                }
                 readonly property string prefix: text.match(/(?:^|\s)(?:from|to):([^\s"]+)$/i)?.[1] ?? ""
                 autoAccept: !prefix
                 delaySearch: true

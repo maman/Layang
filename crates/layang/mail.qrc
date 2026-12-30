@@ -1,6 +1,7 @@
 <RCC>
   <qresource prefix="/">
     <file>qml/Main.qml</file>
+    <file>qml/SearchChips.qml</file>
     <file>qml/Onboarding.qml</file>
     <file>qml/OnboardingProgress.qml</file>
     <file>qml/Spinner.qml</file>
