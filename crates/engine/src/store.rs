@@ -128,6 +128,7 @@ pub enum StoreError {
     Sqlite(rusqlite::Error),
     UnknownAccount(AccountKey),
     AccountConflict,
+    InvalidSetting,
     UnknownThread(ThreadKey),
     UnknownOp(OpId),
     /// A stored body didn't decompress.
@@ -142,6 +143,7 @@ impl fmt::Display for StoreError {
             StoreError::Sqlite(e) => write!(f, "sqlite: {e}"),
             StoreError::UnknownAccount(a) => write!(f, "no account {}", a.0),
             StoreError::AccountConflict => f.write_str("cannot bind account identity"),
+            StoreError::InvalidSetting => f.write_str("invalid or stale Gmail setting"),
             StoreError::UnknownThread(t) => write!(f, "no thread {}", t.0),
             StoreError::UnknownOp(op) => write!(f, "no pending op {}", op.0),
             StoreError::Corrupt(e) => write!(f, "stored body unreadable: {e}"),
@@ -245,13 +247,12 @@ enum StoreMsg {
     },
     Filter {
         account: AccountKey,
-        id: Option<String>,
-        spec: String,
+        change: filters::Change,
         reply: Reply<OpId>,
     },
     TakeFilter {
         account: AccountKey,
-        reply: Reply<Option<(OpId, FilterWrite)>>,
+        reply: Reply<Option<(OpId, FilterWrite, bool)>>,
     },
     FilterResult {
         op_id: OpId,
@@ -327,6 +328,19 @@ impl Store {
             |r| r.get::<_, bool>(0),
         )? {
             conn.execute_batch("ALTER TABLE message ADD COLUMN failed_sender_domain TEXT")?;
+        }
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('filter_op') WHERE name='original')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE filter_op ADD COLUMN original TEXT;
+                ALTER TABLE filter_op ADD COLUMN original_id TEXT;
+                ALTER TABLE filter_op ADD COLUMN email TEXT;
+                COMMIT;",
+            )?;
         }
         backfill_virtual_labels(&mut conn)?;
         index::initialize(&mut conn)?;
@@ -526,8 +540,8 @@ impl Writer {
             StoreMsg::DraftResult { op_id, result, now, reply } => {
                 drop(reply.send(self.draft_result(op_id, result, now)));
             }
-            StoreMsg::Filter { account, id, spec, reply } => {
-                drop(reply.send(self.filter_op(account, id.as_deref(), &spec)));
+            StoreMsg::Filter { account, change, reply } => {
+                drop(reply.send(self.filter_op(account, change)));
             }
             StoreMsg::TakeFilter { account, reply } => drop(reply.send(self.take_filter(account))),
             StoreMsg::FilterResult { op_id, result, now, reply } => {

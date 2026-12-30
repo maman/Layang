@@ -363,8 +363,7 @@ Kirigami.ApplicationWindow {
                                     signatureEditor.account = owner.key
                                     signatureEditor.sendAs = aliases
                                     signatureEditor.currentSendAs = index
-                                    signatureEditor.signatureHtml = (signaturesPage.signatures[owner.key] ?? {})[aliases[index].email] ?? ""
-                                    signatureEditor.savedToGmail = true
+                                    signatureEditor.loadAlias(aliases[index].email)
                                     signatureEditor.open()
                                 }
                             }
@@ -392,11 +391,16 @@ Kirigami.ApplicationWindow {
         }
     }
 
+    function reloadSettings() {
+        filtersPage.reload()
+        signaturesPage.reload()
+    }
+
     FilterEditorDialog {
         id: filterEditor
         onAction: (name, data) => {
             if (name === "createFilter") {
-                filtersPage.save(data)
+                mailbox.edit_setting(data.account, JSON.stringify(data))
                 filterEditor.close()
             }
         }
@@ -404,12 +408,17 @@ Kirigami.ApplicationWindow {
 
     SignatureEditorDialog {
         id: signatureEditor
+        function loadAlias(email) {
+            const entry = signaturesPage.signatures[account]?.[email]
+            signatureHtml = entry?.html ?? ""
+            savedToGmail = !!entry && !entry.pending
+        }
         onAction: (name, data) => {
             if (name === "loadSignature") {
-                signatureEditor.signatureHtml = (signaturesPage.signatures[signatureEditor.account] ?? {})[data.email] ?? ""
+                signatureEditor.loadAlias(data.email)
                 signatureEditor.loadDraft()
             } else if (name === "saveSignature") {
-                signaturesPage.setSignature(signatureEditor.account, data.email, data.html)
+                mailbox.edit_setting(signatureEditor.account, JSON.stringify({kind: "signature", email: data.email, html: data.html}))
                 signatureEditor.close()
             }
         }

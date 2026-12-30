@@ -232,6 +232,9 @@ impl Gmail {
             || oauth::renew_access(&self.http, &self.client, &self.sub),
             |token| {
                 let res = match req.body() {
+                    Some(json) if matches!(req, Request::SignaturePatch { .. }) => {
+                        self.http.patch_json(&url, token, json)
+                    }
                     Some(json) if matches!(req, Request::SaveDraft { id: Some(_), .. }) => {
                         self.http.put_json(&url, token, json)
                     }

@@ -24,13 +24,6 @@ QQC2.ScrollView {
         signatures = next
     }
 
-    function setSignature(key, email, html) {
-        const next = Object.assign({}, signatures)
-        next[key] = Object.assign({}, next[key] ?? {})
-        next[key][email] = html
-        signatures = next
-    }
-
     function aliases(account) {
         const primary = account.aliases.find(a => a.email === account.email) ?? {email: account.email, name: ""}
         return [primary].concat(account.aliases.filter(a => a.email !== account.email))
@@ -86,7 +79,7 @@ QQC2.ScrollView {
                             id: row
                             required property var modelData
                             required property int index
-                            readonly property string summary: page.summary((page.signatures[section.modelData.key] ?? {})[modelData.email])
+                            readonly property string summary: page.summary(page.signatures[section.modelData.key]?.[modelData.email]?.html)
                             Layout.fillWidth: true
                             spacing: 0
 

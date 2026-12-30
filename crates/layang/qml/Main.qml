@@ -196,6 +196,7 @@ Kirigami.ApplicationWindow {
                 break
             }
             case "snooze": window.change(name, data); break
+            case "filter": mailbox.edit_setting(data.account, JSON.stringify(data)); break
             case "unsubscribe": window.showPassiveNotification(qsTr("One-click unsubscribe is not available yet. No request was sent.")); break
             default: window.showPassiveNotification(qsTr("This action is not available yet."))
             }
@@ -303,6 +304,18 @@ Kirigami.ApplicationWindow {
         function onUpdate(json) {
             const e = JSON.parse(json)
             switch (e.type) {
+            case "settingChange": case "settingError": case "filtersUpdated": {
+                if (settings.item) settings.item.reloadSettings()
+                const host = settings.item?.visible ? settings.item : window
+                if (e.type === "settingError") host.showPassiveNotification(qsTr("Couldn't save the change to Gmail."))
+                else if (e.op) {
+                    const notices = {create: qsTr("Filter saved"), edit: qsTr("Filter saved"),
+                        delete: qsTr("Filter deleted"), signature: qsTr("Signature saved")}
+                    host.showPassiveNotification(notices[e.kind], 8000, qsTr("Undo"),
+                        () => mailbox.edit_setting(e.account, JSON.stringify({kind: "undo", op: e.op})))
+                }
+                break
+            }
             case "folders":
                 window.setFolders(e.accounts)
                 break

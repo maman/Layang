@@ -36,7 +36,7 @@ Kirigami.Dialog {
     property string forwardTo: ""
     property string accountEmail: ""
     property string filterId: ""
-    property bool alsoApplyExisting: true
+    property var original: ({})
     property var _snapshot: null
 
     signal action(string name, var data)
@@ -76,6 +76,7 @@ Kirigami.Dialog {
 
     function openWith(data) {
         data = data || {}
+        original = data
         const c = data.criteria || {}
         const a = data.action || {}
         filterId = data.id || ""
@@ -112,9 +113,6 @@ Kirigami.Dialog {
             return qsTr("Preview: 1 matching conversation")
         return qsTr("Preview: %1 matching conversations").arg(previewCount)
     }
-    readonly property string alsoApplyText: previewCount === 1
-        ? qsTr("Also apply to the 1 existing conversation")
-        : qsTr("Also apply to the %1 existing conversations").arg(Math.max(0, previewCount))
 
     function criteriaData() {
         return {
@@ -129,26 +127,25 @@ Kirigami.Dialog {
     }
 
     function filterData() {
-        return {
-            account: root.account,
-            from: root.fromText,
-            to: root.toText,
-            subject: root.subjectText,
-            hasWords: root.hasWords,
-            doesNotHave: root.doesNotHave,
-            hasAttachment: root.hasAttachment,
-            skipInbox: root.skipInbox,
-            markAsRead: root.markAsRead,
-            star: root.star,
-            applyLabel: root.applyLabel,
-            applyLabelName: root.applyLabel ? root.applyLabelName : "",
-            neverSpam: root.neverSpam,
-            categorizeAs: root.categorizeAs,
-            category: root.categorizeAs ? root.category : "",
-            forward: root.forward && root.forwardTo ? root.forwardTo : "",
-            id: root.filterId,
-            alsoApplyExisting: root.alsoApplyExisting
-        }
+        // Carry through Gmail criteria and actions that this editor doesn't expose.
+        const criteria = Object.assign({}, original.criteria, {
+            from: fromText || undefined, to: toText || undefined, subject: subjectText || undefined,
+            query: hasWords || undefined, negatedQuery: doesNotHave || undefined, hasAttachment: hasAttachment || undefined
+        })
+        const action = Object.assign({}, original.action)
+        const categories = ["CATEGORY_UPDATES", "CATEGORY_FORUMS", "CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL"]
+        const add = (action.addLabelIds ?? []).filter(id => id !== "STARRED" && !categories.includes(id) && !labels.some(l => l.id === id))
+        const remove = (action.removeLabelIds ?? []).filter(id => !["INBOX", "UNREAD", "SPAM"].includes(id))
+        if (skipInbox) remove.push("INBOX")
+        if (markAsRead) remove.push("UNREAD")
+        if (neverSpam) remove.push("SPAM")
+        if (star) add.push("STARRED")
+        if (applyLabel) add.push(labels.find(l => l.name === applyLabelName).id)
+        if (categorizeAs) add.push(categories[categoryNames.indexOf(category)])
+        action.addLabelIds = add.length ? add : undefined
+        action.removeLabelIds = remove.length ? remove : undefined
+        action.forward = forward && forwardTo ? forwardTo : undefined
+        return {account: account, kind: filterId ? "edit" : "create", id: filterId, spec: {criteria, action}}
     }
 
     function loadFields() {
@@ -172,7 +169,6 @@ Kirigami.Dialog {
         categorizeRow.checked = root.categorizeAs
         categorizeRow.comboIndex = Math.max(0, root.categoryNames.indexOf(root.category))
         forwardRow.checked = root.forward
-        alsoApplyBox.checked = root.alsoApplyExisting
         Qt.callLater(() => {
             fromRow.cursorPosition = 0
             toRow.cursorPosition = 0
@@ -237,8 +233,7 @@ Kirigami.Dialog {
             categorizeAs: categorizeAs,
             category: category,
             forward: forward,
-            forwardTo: forwardTo,
-            alsoApplyExisting: alsoApplyExisting
+            forwardTo: forwardTo
         }
         loadFields()
         previewTimer.restart()
@@ -263,7 +258,6 @@ Kirigami.Dialog {
             category = _snapshot.category
             forward = _snapshot.forward
             forwardTo = _snapshot.forwardTo
-            alsoApplyExisting = _snapshot.alsoApplyExisting
         }
     }
 
@@ -583,29 +577,6 @@ Kirigami.Dialog {
                 }
             }
 
-            Rectangle {
-                visible: root.previewCount > 0
-                Layout.fillWidth: true
-                implicitHeight: 36
-                color: Kirigami.Theme.alternateBackgroundColor
-                border.width: 0
-
-                Rectangle {
-                    anchors.top: parent.top
-                    width: parent.width
-                    height: 1
-                    color: root.borderColor
-                }
-
-                Check {
-                    id: alsoApplyBox
-                    x: 18
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: root.alsoApplyText
-                    onToggled: root.alsoApplyExisting = checked
-                }
-            }
-
             Kirigami.InlineMessage {
                 visible: root.errorText.length > 0
                 Layout.fillWidth: true
@@ -637,7 +608,7 @@ Kirigami.Dialog {
             QQC2.Label {
                 Layout.leftMargin: 6
                 Layout.fillWidth: true
-                text: qsTr("Saved to Gmail, so it works on every device")
+                text: qsTr("Saved to Gmail, so it works on new mail on every device")
                 color: Kirigami.Theme.disabledTextColor
                 font.pixelSize: 12
                 wrapMode: Text.Wrap
@@ -649,7 +620,8 @@ Kirigami.Dialog {
                 text: root.acceptText
                 primary: true
                 Accessible.defaultButton: true
-                enabled: root.hasCriteria && !root.busy
+                enabled: root.hasCriteria && !root.busy && (!root.applyLabel || root.labelNames.includes(root.applyLabelName))
+                    && (!root.forward || !!root.forwardTo)
                 onClicked: root.action("createFilter", root.filterData())
             }
 

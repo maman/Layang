@@ -157,6 +157,10 @@ pub enum Request {
     FilterDelete {
         id: String,
     },
+    SignaturePatch {
+        email: String,
+        html: String,
+    },
 }
 
 /// Base of every Gmail API path.
@@ -180,7 +184,10 @@ impl Request {
             | Request::FiltersList
             | Request::ForwardingAddresses => 1,
             Request::HistoryList { .. } => 2,
-            Request::MessagesList { .. } | Request::FilterCreate { .. } | Request::FilterDelete { .. } => 5,
+            Request::MessagesList { .. }
+            | Request::FilterCreate { .. }
+            | Request::FilterDelete { .. }
+            | Request::SignaturePatch { .. } => 5,
             Request::ThreadsList { .. } | Request::ThreadModify { .. } => 10,
             Request::MessageGet { .. } | Request::AttachmentGet { .. } => 20,
             Request::ThreadGet { .. } => 40,
@@ -234,6 +241,9 @@ impl Request {
             Request::ThreadModify { id, .. } => format!("threads/{id}/modify?fields=id"),
             Request::FilterCreate { .. } => "settings/filters?fields=id".to_owned(),
             Request::FilterDelete { id } => format!("settings/filters/{}", crate::oauth::encode(id)),
+            Request::SignaturePatch { email, .. } => {
+                format!("settings/sendAs/{}?fields=signature", crate::oauth::encode(email))
+            }
         }
     }
 
@@ -254,6 +264,7 @@ impl Request {
                 Some(serde_json::json!({ "addLabelIds": change.add, "removeLabelIds": change.remove }).to_string())
             }
             Request::FilterCreate { spec } => Some(spec.clone()),
+            Request::SignaturePatch { html, .. } => Some(serde_json::json!({"signature":html}).to_string()),
             _ => None,
         }
     }

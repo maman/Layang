@@ -170,7 +170,9 @@ Kirigami.GlobalDrawer {
                             anchors.centerIn: parent
                             width: 12; height: 12
                             name: item.modelData.open ? "go-down" : "go-next"
-                            color: arrow.hovered || arrow.visualFocus ? Kirigami.Theme.highlightColor : drawer.palette.windowText
+                            readonly property bool active: arrow.hovered || arrow.down || arrow.visualFocus
+                            color: active && !button.highlighted ? Kirigami.Theme.highlightColor : rowLabel.color
+                            opacity: active ? 1 : 0.55
                         }
                         Accessible.name: (item.modelData.open ? qsTr("Collapse %1") : qsTr("Expand %1")).arg(item.modelData.name)
                         onClicked: drawer.toggle(item.modelData.group, visualFocus)
@@ -191,6 +193,7 @@ Kirigami.GlobalDrawer {
                             Rectangle { anchors.centerIn: parent; visible: !item.modelData.icon && !!item.modelData.tint; width: 12; height: 12; radius: 2; color: item.modelData.tint ?? "transparent" }
                         }
                         QQC.Label {
+                            id: rowLabel
                             Layout.fillWidth: true
                             Layout.topMargin: 4
                             textFormat: Text.PlainText

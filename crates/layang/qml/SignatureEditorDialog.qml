@@ -71,10 +71,19 @@ Kirigami.Dialog {
     function loadDraft() {
         _loading = true
         editor.text = root.signatureHtml
+        initialDocument = editor.text
         addNewBox.checked = root.addToNew
         addRepliesBox.checked = root.addToReplies
         _loading = false
         _dirty = false
+    }
+
+    property string initialDocument: ""
+    function signatureFragment() {
+        if (editor.text === initialDocument) return signatureHtml
+        if (!editor.length) return ""
+        // QTextDocument exports a complete document, including Qt's stylesheet.
+        return editor.text.replace(/^[\s\S]*?<body\b[^>]*>/i, "").replace(/<\/body>[\s\S]*$/i, "").trim()
     }
 
     function loadSendAs() {
@@ -499,7 +508,7 @@ Kirigami.Dialog {
                     account: root.account,
                     email: root.currentEmail,
                     index: root.currentSendAs,
-                    html: editor.text,
+                    html: root.signatureFragment(),
                     addToNew: addNewBox.checked,
                     addToReplies: addRepliesBox.checked
                 })

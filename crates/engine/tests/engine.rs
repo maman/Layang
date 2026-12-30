@@ -375,7 +375,8 @@ impl MockGmail {
                 Ok(filter.to_string())
             }
             Request::FilterDelete { id } => self.filters.remove(id).map(|_| String::new()).ok_or(ApiError::NotFound),
-            Request::SendAsList
+            Request::SignaturePatch { .. }
+            | Request::SendAsList
             | Request::FiltersList
             | Request::SaveDraft { .. }
             | Request::Send { .. }
@@ -1195,6 +1196,96 @@ fn an_acknowledged_op_stays_undoable_once_for_the_undo_window() {
     s.complete(star, OpOutcome::Done, 62_001).unwrap();
     assert!(matches!(s.undo(inverse), Err(StoreError::UnknownOp(_))));
     assert!(s.undo(star).unwrap().is_some());
+}
+
+#[test]
+fn an_unconfirmed_filter_create_cannot_claim_an_identical_remote_rule() {
+    let db = Db::new("filter-ambiguous");
+    let spec = json!({"criteria":{"subject":"one"},"action":{"addLabelIds":["STARRED"]}});
+    let store = db.store();
+    let op = store.create_filter(A, &spec.to_string()).unwrap();
+    assert!(store.dispatch_filter(A, 1, |_| Err(ApiError::Transient)).is_err());
+    let mut existing = spec;
+    existing["id"] = json!("unrelated");
+    let result = store.dispatch_filter(A, 2, |write| {
+        assert_eq!(write, FilterWrite::List);
+        Ok(json!({"filter":[existing]}).to_string())
+    });
+    assert!(matches!(result, Err(SyncError::Api(ApiError::Permanent(409)))));
+    assert!(matches!(store.undo(op), Err(StoreError::UnknownOp(_))));
+    assert_eq!(store.dispatch_filter(A, 3, |_| panic!("must not delete")).unwrap(), None);
+}
+
+#[test]
+fn filter_replacement_survives_restart_and_undo_restores_before_removing() {
+    let mut db = Db::new("filter-replace");
+    let original = json!({"criteria":{"subject":"sample","size":500,"sizeComparison":"larger"},"action":{"addLabelIds":["STARRED"]}});
+    let mut edited = original.clone();
+    edited["criteria"]["subject"] = json!("updated");
+    let mut old = original.clone();
+    old["id"] = json!("old");
+    db.store().set_setting("filters", &json!([old]).to_string()).unwrap();
+    let op = db.store().edit_filter(A, "old", &original.to_string(), &edited.to_string()).unwrap();
+    let mut gmail = gmail_with(&[], 1);
+    gmail.filters.insert("old".into(), old);
+    let send =
+        |db: &Db, gmail: &mut MockGmail| db.store().dispatch_filter(A, 10, |w| gmail.handle(&w.request())).unwrap();
+    assert_eq!(send(&db, &mut gmail), Some(op));
+    assert_eq!(gmail.filters.len(), 2);
+    assert!(
+        db.store()
+            .dispatch_filter(A, 11, |w| {
+                assert_eq!(w, FilterWrite::Delete { id: "old".into() });
+                Err(ApiError::Transient)
+            })
+            .is_err()
+    );
+    db.store = None;
+    db.store = Some(Store::open(&db.dir.join("mail.db"), || {}).unwrap().0);
+    let pending = db.reader.settings_rows(A, "filters").unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["criteria"], edited["criteria"]);
+    assert_eq!(send(&db, &mut gmail), Some(op));
+    assert_eq!(gmail.filters.len(), 1);
+    assert!(!gmail.filters.contains_key("old"));
+    assert_eq!(db.store().undo(op).unwrap(), Some(op));
+    assert_eq!(send(&db, &mut gmail), Some(op));
+    assert_eq!(gmail.filters.len(), 2);
+    assert_eq!(send(&db, &mut gmail), Some(op));
+    assert_eq!(gmail.filters.len(), 1);
+    assert_eq!(gmail.filters.values().next().unwrap()["criteria"], original["criteria"]);
+    assert_eq!(send(&db, &mut gmail), None);
+}
+
+#[test]
+fn offline_signature_edit_and_in_flight_undo_only_patch_the_selected_alias() {
+    let db = Db::new("signature-offline");
+    let store = db.store();
+    let email = "work+alias@example.invalid";
+    let aliases =
+        json!([{"email":"primary@example.invalid","signature":"other"},{"email":email,"signature":"<b>old</b>"}]);
+    store.set_setting("sendAs", &aliases.to_string()).unwrap();
+    let op = store.edit_signature(A, email, "<b>old</b>", "").unwrap();
+    assert!(store.dispatch_filter(A, 1, |_| Err(ApiError::Quota)).is_err());
+    assert_eq!(db.reader.settings_rows(A, "sendAs").unwrap()[1]["signature"], "");
+    assert_eq!(store.dispatch_filter(AccountKey(2), 2, |_| panic!("wrong account")).unwrap(), None);
+    for html in ["", "<b>old</b>"] {
+        assert_eq!(
+            store
+                .dispatch_filter(A, 3, |w| {
+                    let req = w.request();
+                    assert_eq!(req.path(), "settings/sendAs/work%2Balias%40example.invalid?fields=signature");
+                    assert_eq!(req.body(), Some(json!({"signature":html}).to_string()));
+                    if html.is_empty() {
+                        assert_eq!(store.undo(op).unwrap(), Some(op));
+                    }
+                    Ok("{}".into())
+                })
+                .unwrap(),
+            Some(op)
+        );
+    }
+    assert_eq!(json!(db.reader.settings_rows(A, "sendAs").unwrap()), aliases);
 }
 
 #[test]

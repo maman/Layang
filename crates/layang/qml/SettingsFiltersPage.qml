@@ -24,69 +24,8 @@ QQC2.ScrollView {
         filters = next
     }
 
-    function setFilters(key, list) {
-        const next = Object.assign({}, filters)
-        next[key] = list
-        filters = next
-    }
-
     function remove(owner, filter) {
-        mailbox.delete_filter(owner.key, filter.id, 0)
-    }
-
-    Connections {
-        target: mailbox
-        function onUpdate(json) {
-            const e = JSON.parse(json)
-            if (e.type === "filterChange" && e.op) {
-                page.setFilters(e.account, (page.filters[e.account] ?? []).filter(f => f.id !== e.id))
-                applicationWindow().showPassiveNotification(qsTr("Filter deleted"), "short", qsTr("Undo"),
-                    () => mailbox.delete_filter(e.account, e.id, e.op))
-            } else if (e.type === "filtersUpdated" || e.type === "filterChange") {
-                page.reload()
-            } else if (e.type === "filterError") {
-                page.reload()
-                applicationWindow().showPassiveNotification(qsTr("Gmail did not confirm the filter change."))
-            }
-        }
-    }
-
-    // Stores the editor's fields as a Gmail filter resource.
-    function save(data) {
-        const owner = accounts.find(a => a.key === data.account)
-        if (!owner)
-            return
-        const label = owner.labels.find(f => !f.icon && f.name === data.applyLabelName)
-        const categories = {}
-        categories[qsTr("Updates")] = "CATEGORY_UPDATES"
-        categories[qsTr("Forums")] = "CATEGORY_FORUMS"
-        categories[qsTr("Promotions")] = "CATEGORY_PROMOTIONS"
-        categories[qsTr("Social")] = "CATEGORY_SOCIAL"
-        const criteria = {}
-        if (data.from) criteria.from = data.from
-        if (data.to) criteria.to = data.to
-        if (data.subject) criteria.subject = data.subject
-        if (data.hasWords) criteria.query = data.hasWords
-        if (data.doesNotHave) criteria.negatedQuery = data.doesNotHave
-        if (data.hasAttachment) criteria.hasAttachment = true
-        const add = []
-        const remove = []
-        if (data.skipInbox) remove.push("INBOX")
-        if (data.markAsRead) remove.push("UNREAD")
-        if (data.star) add.push("STARRED")
-        if (data.applyLabel && label) add.push(label.id)
-        if (data.neverSpam) remove.push("SPAM")
-        if (data.categorizeAs && categories[data.category]) add.push(categories[data.category])
-        const action = {addLabelIds: add, removeLabelIds: remove}
-        if (data.forward) action.forward = data.forward
-        const list = (filters[owner.key] ?? []).slice()
-        const filter = {id: data.id || "local-" + Date.now(), criteria: criteria, action: action}
-        const index = list.findIndex(f => f.id === filter.id)
-        if (index >= 0)
-            list[index] = filter
-        else
-            list.push(filter)
-        setFilters(owner.key, list)
+        mailbox.edit_setting(owner.key, JSON.stringify({kind: "delete", id: filter.id}))
     }
 
     function matchText(c) {
@@ -201,6 +140,7 @@ QQC2.ScrollView {
                                 QQC2.ToolButton {
                                     icon.name: "document-edit"
                                     text: qsTr("Edit Filter")
+                                    enabled: !row.modelData.pending
                                     display: QQC2.AbstractButton.IconOnly
                                     QQC2.ToolTip.text: text
                                     QQC2.ToolTip.visible: hovered
@@ -210,6 +150,7 @@ QQC2.ScrollView {
                                 QQC2.ToolButton {
                                     icon.name: "edit-delete"
                                     text: qsTr("Delete Filter")
+                                    enabled: !row.modelData.pending
                                     display: QQC2.AbstractButton.IconOnly
                                     QQC2.ToolTip.text: text
                                     QQC2.ToolTip.visible: hovered

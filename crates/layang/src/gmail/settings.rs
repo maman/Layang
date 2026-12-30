@@ -11,7 +11,7 @@ use engine::model::{AccountKey, ThreadKey};
 use engine::store::Reader;
 use serde_json::{Value, json};
 
-use super::{ACCOUNT, state_dir};
+use super::state_dir;
 
 #[cxx_qt::bridge]
 mod ffi {
@@ -43,18 +43,13 @@ fn reader() -> Option<Reader> {
 }
 
 fn setting(account: i64, key: &str) -> Value {
-    let key = if AccountKey(account) == ACCOUNT { key.to_owned() } else { format!("{account}:{key}") };
-    reader()
-        .and_then(|r| r.setting(&key).ok().flatten())
-        .and_then(|v| serde_json::from_str(&v).ok())
-        .unwrap_or(Value::Null)
+    Value::Array(reader().and_then(|r| r.settings_rows(AccountKey(account), key).ok()).unwrap_or_default())
 }
 
 impl ffi::GmailSettings {
     /// The account's Gmail filters as a JSON array of filter resources.
     fn filters(&self, account: i64) -> QString {
-        let filters = setting(account, "filters");
-        QString::from(&json!(filters.as_array().cloned().unwrap_or_default()).to_string())
+        QString::from(&setting(account, "filters").to_string())
     }
 
     /// The account's accepted forwarding addresses as a JSON array of `{email, name}`,
@@ -76,13 +71,15 @@ impl ffi::GmailSettings {
         QString::from(&json!(accepted).to_string())
     }
 
-    /// The account's send-as signatures as a JSON object from address to HTML.
+    /// Signature HTML and sync state keyed by send-as address.
     fn signatures(&self, account: i64) -> QString {
         let signatures: serde_json::Map<String, Value> = setting(account, "sendAs")
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|a| Some((a["email"].as_str()?.to_owned(), a["signature"].as_str().unwrap_or("").into())))
+            .filter_map(|a| {
+                Some((a["email"].as_str()?.to_owned(), json!({"html":a["signature"],"pending":a["pending"]==true})))
+            })
             .collect();
         QString::from(&Value::Object(signatures).to_string())
     }

@@ -60,7 +60,7 @@ mod ffi {
         #[qinvokable]
         fn rsvp(self: &Mailbox, account: i64, id: &QString, answer: &QString, undo: i64);
         #[qinvokable]
-        fn delete_filter(self: &Mailbox, account: i64, id: &QString, undo: i64);
+        fn edit_setting(self: &Mailbox, account: i64, request: &QString);
         #[qinvokable]
         fn undo(self: &Mailbox, op: i64);
         #[qinvokable]
@@ -84,7 +84,7 @@ enum Command {
     LoadMore(u64),
     Suggest(String, AccountKey),
     Rsvp(AccountKey, String, String, i64),
-    DeleteFilter(AccountKey, String, i64),
+    EditSetting(AccountKey, String),
     Results(AccountKey, Option<ApiError>, u64),
     Connectivity(AccountKey, bool),
     Page(u32),
@@ -189,8 +189,8 @@ impl ffi::Mailbox {
     fn undo(&self, op: i64) {
         self.send(Command::Undo(op));
     }
-    fn delete_filter(&self, account: i64, id: &QString, undo: i64) {
-        self.send(Command::DeleteFilter(AccountKey(account), id.to_string(), undo));
+    fn edit_setting(&self, account: i64, request: &QString) {
+        self.send(Command::EditSetting(AccountKey(account), request.to_string()));
     }
     fn refresh(&self) {
         self.send(Command::Refresh);
@@ -761,37 +761,73 @@ impl Cache {
                 return Ok(());
             }
             Command::Change(request) => self.change(ui, &request),
-            Command::DeleteFilter(account, id, undo) => return self.delete_filter(ui, account, &id, undo),
+            Command::EditSetting(account, request) => {
+                self.edit_setting(ui, account, &request);
+                return Ok(());
+            }
             Command::Undo(op) => self.undo(ui, op),
         }
         self.folders(ui)
     }
 
-    fn delete_filter(&self, ui: &Ui, account: AccountKey, id: &str, undo: i64) -> engine::store::Result<()> {
-        let op = if undo > 0 {
-            self.store.undo(OpId(undo)).map(|_| None)
-        } else {
-            let filters = self.account_setting(account, "filters")?.unwrap_or_default();
-            let Some(mut spec) =
-                serde_json::from_str::<Vec<Value>>(&filters).unwrap_or_default().into_iter().find(|f| f["id"] == id)
-            else {
-                emit(ui, json!({"type":"filterError"}));
-                return Ok(());
-            };
-            if let Some(fields) = spec.as_object_mut() {
-                fields.remove("id");
+    fn edit_setting(&self, ui: &Ui, account: AccountKey, request: &str) {
+        let data: Value = serde_json::from_str(request).unwrap_or_default();
+        match self.queue_setting(account, &data) {
+            Ok(op) => {
+                emit(ui, json!({"type":"settingChange","account":account.0,"kind":data["kind"],"op":op.map(|id|id.0)}));
+                if !self.offline.contains(&account)
+                    && let Some((tx, _)) = self.workers.get(&account)
+                {
+                    let _ = tx.send(Network::Flush);
+                }
             }
-            self.store.delete_filter(account, id, &spec.to_string()).map(|op| Some(op.0))
-        };
-        if let Ok(op) = op {
-            emit(ui, json!({"type":"filterChange","account":account.0,"id":id,"op":op}));
-            if let Some((tx, _)) = self.workers.get(&account) {
-                let _ = tx.send(Network::Flush);
-            }
-        } else {
-            emit(ui, json!({"type":"filterError"}));
+            Err(_) => emit(ui, json!({"type":"settingError"})),
         }
-        Ok(())
+    }
+
+    fn queue_setting(&self, account: AccountKey, data: &Value) -> engine::store::Result<Option<OpId>> {
+        let invalid = || engine::store::StoreError::InvalidSetting;
+        let op = match data["kind"].as_str() {
+            Some("undo") => {
+                self.store.undo(OpId(data["op"].as_i64().ok_or_else(invalid)?))?;
+                return Ok(None);
+            }
+            Some("signature") => {
+                let email = data["email"].as_str().ok_or_else(invalid)?;
+                let html = data["html"].as_str().ok_or_else(invalid)?;
+                let alias = self
+                    .reader
+                    .settings_rows(account, "sendAs")?
+                    .into_iter()
+                    .find(|a| a["email"] == email)
+                    .ok_or_else(invalid)?;
+                let original = alias["signature"].as_str().unwrap_or_default();
+                if original == html {
+                    return Ok(None);
+                }
+                self.store.edit_signature(account, email, original, html)?
+            }
+            Some("create") => self.store.create_filter(account, &data["spec"].to_string())?,
+            Some("delete" | "edit") => {
+                let id = data["id"].as_str().ok_or_else(invalid)?;
+                let mut old = self
+                    .reader
+                    .settings_rows(account, "filters")?
+                    .into_iter()
+                    .find(|f| f["id"] == id && f["pending"] != true)
+                    .ok_or_else(invalid)?;
+                old.as_object_mut().ok_or_else(invalid)?.remove("id");
+                if data["kind"] == "delete" {
+                    self.store.delete_filter(account, id, &old.to_string())?
+                } else if old == data["spec"] {
+                    return Ok(None);
+                } else {
+                    self.store.edit_filter(account, id, &old.to_string(), &data["spec"].to_string())?
+                }
+            }
+            _ => return Err(invalid()),
+        };
+        Ok(Some(op))
     }
 
     fn compose(
@@ -1238,13 +1274,21 @@ impl Session {
             match self.store.dispatch_filter(self.account, now_ms(), |write| self.gmail.fetch(&write.request())) {
                 Ok(Some(_)) => filters_changed = true,
                 Ok(None) => break,
-                Err(_) => {
-                    emit(ui, json!({"type":"filterError"}));
+                Err(error) => {
+                    if matches!(
+                        error,
+                        sync::SyncError::Api(ApiError::Permanent(_) | ApiError::NotFound) | sync::SyncError::Store(_)
+                    ) {
+                        emit(ui, json!({"type":"settingError"}));
+                    }
                     break;
                 }
             }
         }
-        if filters_changed && self.directory().is_ok() {
+        if filters_changed {
+            if self.gmail.failure.is_none() {
+                let _ = self.directory();
+            }
             emit(ui, json!({"type":"filtersUpdated"}));
         }
         if self.flush_outgoing().is_err() {
