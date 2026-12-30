@@ -91,8 +91,9 @@ Kirigami.Dialog {
                 Layout.bottomMargin: 14
                 spacing: 14
 
-                QQC2.BusyIndicator {
+                Spinner {
                     running: dialog.visible
+                    thickness: 3
                     implicitWidth: 36
                     implicitHeight: 36
                     Layout.alignment: Qt.AlignVCenter

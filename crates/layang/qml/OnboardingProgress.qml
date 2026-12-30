@@ -3,7 +3,6 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls as QQC
 import QtQuick.Layouts
-import QtQuick.Shapes
 import org.kde.kirigami as Kirigami
 
 /**
@@ -86,14 +85,15 @@ QQC.Control {
             to: progress.total > 0 ? progress.total : 1
             value: Math.min(progress.done, progress.total > 0 ? progress.total : 0)
 
-            background: Rectangle {
-                implicitHeight: 4
-                radius: 2
-                color: Qt.tint(progress.palette.base, Qt.alpha(progress.palette.highlight, 0.22))
-            }
+            background: null
 
             contentItem: Item {
                 implicitHeight: 4
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 2
+                    color: Qt.tint(progress.palette.base, Qt.alpha(progress.palette.highlight, 0.22))
+                }
                 Rectangle {
                     width: bar.visualPosition * parent.width
                     height: parent.height
@@ -111,61 +111,6 @@ QQC.Control {
             color: progress.secondary
             font.pixelSize: 12
             wrapMode: Text.Wrap
-        }
-    }
-
-    component Spinner: QQC.BusyIndicator {
-        id: indicator
-
-        property real thickness: 2
-
-        implicitWidth: 16
-        implicitHeight: 16
-        running: true
-
-        contentItem: Item {
-            Rectangle {
-                anchors.fill: parent
-                anchors.margins: indicator.thickness / 2
-                radius: width / 2
-                color: "transparent"
-                border.width: indicator.thickness
-                border.color: Qt.rgba(indicator.palette.highlight.r, indicator.palette.highlight.g, indicator.palette.highlight.b, 0.25)
-            }
-
-            Item {
-                anchors.fill: parent
-
-                Shape {
-                    anchors.fill: parent
-                    antialiasing: true
-                    preferredRendererType: Shape.CurveRenderer
-
-                    ShapePath {
-                        strokeColor: indicator.palette.highlight
-                        strokeWidth: indicator.thickness
-                        fillColor: "transparent"
-                        capStyle: ShapePath.RoundCap
-
-                        PathAngleArc {
-                            centerX: indicator.width / 2
-                            centerY: indicator.height / 2
-                            radiusX: indicator.width / 2 - indicator.thickness / 2
-                            radiusY: indicator.height / 2 - indicator.thickness / 2
-                            startAngle: -135
-                            sweepAngle: 90
-                        }
-                    }
-                }
-
-                RotationAnimator on rotation {
-                    from: 0
-                    to: 360
-                    duration: 1000
-                    loops: Animation.Infinite
-                    running: indicator.running
-                }
-            }
         }
     }
 }

@@ -14,7 +14,10 @@ Kirigami.InlineMessage {
     visible: locked || ["offline", "quota", "auth"].includes(problem)
     type: problem === "portal" ? Kirigami.MessageType.Error
         : locked || problem === "auth" ? Kirigami.MessageType.Warning : Kirigami.MessageType.Information
-    icon.name: locked ? "lock" : problem === "auth" ? "dialog-warning" : "view-refresh"
+    icon.name: locked ? "lock" : problem === "auth" ? "dialog-warning" : problem === "quota" ? "info-symbolic" : "view-refresh"
+    // The mockup tints the lock and the info glyph in the message's own colour.
+    icon.color: problem === "portal" ? Kirigami.Theme.negativeTextColor : problem === "keyring" ? Kirigami.Theme.neutralTextColor
+        : problem === "quota" ? Kirigami.Theme.activeTextColor : "transparent"
     text: {
         switch (problem) {
         case "offline": return qsTr("You're offline. Changes are saved here and sync when you're back online.")

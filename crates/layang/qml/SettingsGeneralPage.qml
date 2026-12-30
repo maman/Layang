@@ -136,8 +136,7 @@ QQC2.ScrollView {
                                     width: parent.width - 16
                                     textFormat: Text.PlainText
                                     text: page.commandText
-                                    color: Kirigami.Theme.disabledTextColor
-                                    wrapMode: Text.WrapAnywhere
+                                    wrapMode: Text.Wrap
                                     font.family: "Noto Sans Mono"
                                     font.pixelSize: 12
                                 }

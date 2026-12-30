@@ -77,12 +77,15 @@ Item {
             signal play()
             visible: root.inbox
             anchors.horizontalCenter: parent.horizontalCenter
-            width: 96
-            height: 80
+            width: 120
+            height: 100
 
+            // The 96 × 80 drawing is shown at 120 × 100, as in the mockup.
             Item {
                 width: 96
                 height: 80
+                scale: 1.25
+                transformOrigin: Item.TopLeft
 
                 Repeater {
                     model: [["#3daee9", 14, 20, -30], ["#27ae60", 26, 10, 25],
@@ -154,6 +157,9 @@ Item {
                         id: tray
                         anchors.fill: parent
                         preferredRendererType: Shape.CurveRenderer
+                        // Tint the list's own View background, as the mockup does.
+                        Kirigami.Theme.colorSet: Kirigami.Theme.View
+                        Kirigami.Theme.inherit: false
                         readonly property color background: Kirigami.Theme.backgroundColor
                         ShapePath {
                             strokeColor: tray.Kirigami.Theme.highlightColor
@@ -169,6 +175,15 @@ Item {
         }
 
         Kirigami.PlaceholderMessage {
+            id: message
+            // The celebration's headline is 20 px, larger than other placeholders' titles (mockup screen 33).
+            readonly property Item headline: Array.from(children).find(child => child instanceof Kirigami.Heading) ?? null
+            Binding {
+                target: message.headline
+                when: root.inbox && message.headline
+                property: "font.pixelSize"
+                value: 20
+            }
             width: parent.width
             type: root.inbox || root.searching ? Kirigami.PlaceholderMessage.Actionable : Kirigami.PlaceholderMessage.Informational
             icon.name: root.inbox ? "" : root.searching ? "search-symbolic" : root.systemFolder ? "mail-folder-inbox-symbolic" : "tag-symbolic"
