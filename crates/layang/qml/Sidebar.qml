@@ -31,14 +31,14 @@ Kirigami.GlobalDrawer {
             if (!f.icon || f.category || f.id === "IMPORTANT") continue
             const open = expanded.includes(f.id)
             const children = accounts.map(a => Object.assign({}, a.labels.find(l => l.id === f.id), {key: a.key,
-                name: a.displayName, bar: a.tint, child: true}))
+                name: a.displayName, icon: "", bar: accounts.length > 1 ? a.tint : null, child: true}))
             result.push(Object.assign({}, f, {key: 0, group: f.id, open, heading: f.id === "INBOX" ? qsTr("Favorites") : "",
                 unread: open ? 0 : children.reduce((sum, l) => sum + l.unread, 0),
                 total: open ? 0 : children.reduce((sum, l) => sum + l.total, 0)}))
             if (open) for (const child of children) result.push(child)
         }
         for (const a of accounts) {
-            result.push(Object.assign({}, a.labels.find(f => f.id === "IMPORTANT"), {key: a.key, heading: a.displayName, tint: a.tint}))
+            result.push(Object.assign({}, a.labels.find(f => f.id === "IMPORTANT"), {key: a.key, heading: a.displayName, tint: accounts.length > 1 ? a.tint : null}))
             for (const category of [true, false]) {
                 const group = a.key + (category ? ":categories" : ":more")
                 const open = expanded.includes(group)
@@ -164,7 +164,7 @@ Kirigami.GlobalDrawer {
                             implicitWidth: 16; implicitHeight: 16
                             ControlsImpl.IconImage { anchors.fill: parent; color: drawer.palette.windowText; name: item.modelData.icon ?? ""; visible: !item.modelData.bar && !!name }
                             Rectangle { anchors.centerIn: parent; visible: !!item.modelData.bar; width: 3; height: 14; radius: 1.5; color: item.modelData.bar ?? "transparent" }
-                            Rectangle { anchors.centerIn: parent; visible: !item.modelData.icon; width: 12; height: 12; radius: 2; color: item.modelData.tint ?? "transparent" }
+                            Rectangle { anchors.centerIn: parent; visible: !item.modelData.icon && !!item.modelData.tint; width: 12; height: 12; radius: 2; color: item.modelData.tint ?? "transparent" }
                         }
                         QQC.Label {
                             Layout.fillWidth: true
