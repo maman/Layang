@@ -18,6 +18,8 @@ ListView {
     property int pendingIndex: -1
     property int cursor: -1
     property bool ready: false
+    // The first download has no rows yet: draw the mockup's shorter placeholders under the progress header.
+    property bool downloading: false
     property bool hasMore: false
 
     function reset(total, changedFolder) {
@@ -110,12 +112,13 @@ ListView {
     component Skeleton: Item {
         id: skeleton
         required property int index
+        property bool firstDownload: false
         readonly property color shade: Qt.alpha(Kirigami.Theme.textColor, 0.09)
         width: list.width
-        height: list.rowHeight
+        height: firstDownload ? 74 : list.rowHeight
         Rectangle {
             x: 18
-            y: 10
+            y: skeleton.firstDownload ? 12 : 10
             width: 32
             height: 32
             radius: 16
@@ -124,12 +127,13 @@ ListView {
         Column {
             id: bars
             x: 60
-            y: 15
+            y: skeleton.firstDownload ? 16 : 15
             width: parent.width - x - 16
-            spacing: 9
+            spacing: skeleton.firstDownload ? 8 : 9
             Repeater {
-                model: [48 + (skeleton.index * 17) % 30, 78 - (skeleton.index * 11) % 22,
-                        66 + (skeleton.index * 7) % 24]
+                model: skeleton.firstDownload
+                    ? [55 + (skeleton.index * 17) % 30, 80 - (skeleton.index * 11) % 25, 65 + (skeleton.index * 7) % 25]
+                    : [48 + (skeleton.index * 17) % 30, 78 - (skeleton.index * 11) % 22, 66 + (skeleton.index * 7) % 24]
                 Rectangle {
                     required property int modelData
                     width: bars.width * modelData / 100
@@ -139,6 +143,7 @@ ListView {
                 }
             }
             Rectangle {
+                visible: !skeleton.firstDownload
                 width: 64
                 height: 16
                 radius: 4
@@ -149,8 +154,8 @@ ListView {
 
     Column {
         Repeater {
-            model: !list.count && !list.ready ? Math.ceil(list.height / list.rowHeight) : 0
-            Skeleton {}
+            model: list.count ? 0 : list.downloading ? Math.ceil(list.height / 74) : list.ready ? 0 : Math.ceil(list.height / list.rowHeight)
+            Skeleton { firstDownload: list.downloading }
         }
     }
 

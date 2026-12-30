@@ -234,6 +234,12 @@ Kirigami.ApplicationWindow {
                 }
                 else if (name === "setSetting" && data.key === "sender") preferences.sender = data.value
                 else if (name === "setSetting" && data.key === "undoSendSeconds") preferences.undoSendSeconds = data.value
+                // Mock until the engine has Drive incremental authorization: show the first account's browser wait.
+                else if (name === "setSetting" && data.key === "syncSnoozesAndSettings" && data.value && window.accounts.length)
+                    settings.item.driveRequest = {accountName: window.accounts[0].aliases[0]?.name || window.accounts[0].displayName,
+                        accountEmail: window.accounts[0].email, accountIndex: 1, accountCount: window.accounts.length,
+                        url: "https://accounts.google.com/o/oauth2/v2/auth?scope=https://www.googleapis.com/auth/drive.appdata&include_granted_scopes=true"}
+                else if (name === "cancelDriveSync") settings.item.driveRequest = null
                 else showPassiveNotification(qsTr("This action is not available yet."))
             }
         }
@@ -631,6 +637,7 @@ Kirigami.ApplicationWindow {
                     accounts: window.accounts
                     secondary: window.secondary
                     selectedThread: reader.thread
+                    downloading: window.syncStatus === "downloading"
                     onChosen: row => reader.select(row)
                     onToggleRequested: row => {
                         reader.select(null)
@@ -695,15 +702,16 @@ Kirigami.ApplicationWindow {
                     ReplyTool { id: forward; operation: "forward"; icon.name: "mail-forward"; text: qsTr("Forward") }
                     QQC.Label { Layout.fillWidth: true; text: window.wideScreen ? "" : reader.subject; textFormat: Text.PlainText; elide: Text.ElideRight }
                     QQC.ToolButton { id: unsubscribe; visible: readerTools.expanded && reader.mailingList && !reader.spam && readerTools.remaining >= implicitWidth; text: qsTr("Unsubscribe"); onClicked: window.command("unsubscribe") }
-                    ReaderTool { id: archive; visible: !reader.spam; icon.name: "archive-insert"; text: qsTr("Archive"); enabled: !!reader.row?.inbox; onClicked: window.change("archive") }
+                    ReaderTool { id: archive; visible: reader.hasConversation && !reader.spam; icon.name: "archive-insert"; text: qsTr("Archive"); enabled: !!reader.row?.inbox; onClicked: window.change("archive") }
                     ReaderTool { visible: reader.spam; icon.name: "mail-folder-inbox"; text: qsTr("Not Spam"); onClicked: window.change("notSpam") }
-                    ReaderTool { id: remove; icon.name: "edit-delete"; text: qsTr("Delete"); onClicked: window.change("delete") }
-                    ReaderTool { id: snooze; visible: readerTools.expanded && !reader.spam && readerTools.extra >= implicitWidth; icon.name: "clock"; text: qsTr("Snooze"); onClicked: window.command("snooze") }
+                    ReaderTool { id: remove; visible: reader.hasConversation; icon.name: "edit-delete"; text: qsTr("Delete"); onClicked: window.change("delete") }
+                    ReaderTool { id: snooze; visible: readerTools.expanded && reader.hasConversation && !reader.spam && readerTools.extra >= implicitWidth; icon.name: "clock"; text: qsTr("Snooze"); onClicked: window.command("snooze") }
                     ReaderTool { id: label; visible: snooze.visible && readerTools.extra >= snooze.implicitWidth + implicitWidth; icon.name: "tag"; text: qsTr("Label"); onClicked: window.command("labels") }
                     ReaderTool { id: unread; visible: label.visible && readerTools.extra >= snooze.implicitWidth + label.implicitWidth + implicitWidth; icon.name: "mail-mark-unread"; text: qsTr("Mark as Unread"); onClicked: window.change("unread") }
-                    QQC.ToolSeparator { id: separator; visible: window.wideScreen }
+                    QQC.ToolSeparator { id: separator; visible: window.wideScreen && reader.hasConversation }
                     Tool {
                         id: overflow
+                        visible: reader.hasConversation
                         icon.name: "overflow-menu"; text: qsTr("More actions")
                         onClicked: more.popup()
                         QQC.Menu {

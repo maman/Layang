@@ -3,6 +3,7 @@
     <file>qml/Main.qml</file>
     <file>qml/Onboarding.qml</file>
     <file>qml/OnboardingProgress.qml</file>
+    <file>qml/Spinner.qml</file>
     <file>qml/OnboardingWarningIcon.svg</file>
     <file>qml/Layang16.svg</file>
     <file>qml/Sidebar.qml</file>

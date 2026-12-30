@@ -59,7 +59,8 @@ T.SwitchDelegate {
                 visible: root.description !== ""
                 text: root.description
                 wrapMode: Text.Wrap
-                color: Kirigami.Theme.disabledTextColor
+                // A disabled row fades only its title and switch; the description keeps the card's dim colour.
+                color: root.parent?.Kirigami.Theme.disabledTextColor ?? Kirigami.Theme.disabledTextColor
                 font.pixelSize: 12
                 Accessible.ignored: true
             }

@@ -970,6 +970,27 @@ impl Cache {
     }
 }
 
+/// Debug builds only: `LAYANG_FIXTURE` stands in for Gmail so screenshots never reach a real account.
+/// Each account's sync ends in the given status: `download` (first download, 1,240 of about 5,000),
+/// `quota`, `portal`, or anything else for a healthy sync. Refresh reloads the cached view.
+#[cfg(debug_assertions)]
+fn fixture_network(ui: &Ui, account: AccountKey, rx: &mpsc::Receiver<Network>, script: &str) {
+    match script {
+        "download" => {
+            status(ui, account, "downloading");
+            emit(ui, json!({"type":"progress", "account":account.0, "done":1240, "total":5000}));
+        }
+        "quota" => status(ui, account, failure_state(ApiError::Quota)),
+        "portal" => status(ui, account, failure_state(ApiError::PortalMissing)),
+        _ => status(ui, account, "ok"),
+    }
+    while let Ok(event) = rx.recv() {
+        if matches!(event, Network::Refresh) {
+            let _ = ui.queue(|mail| mail.send(Command::Reload));
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SearchAction {
     Start,
@@ -981,6 +1002,11 @@ enum SearchAction {
 
 fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selection: &AtomicU64, view: &AtomicU64) {
     let account = session.account;
+    #[cfg(debug_assertions)]
+    if let Ok(script) = std::env::var("LAYANG_FIXTURE") {
+        drop(session);
+        return fixture_network(ui, account, rx, &script);
+    }
     let mut next = Instant::now();
     let mut flush = None;
     let mut directory = true;
