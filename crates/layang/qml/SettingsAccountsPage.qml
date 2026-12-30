@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls as QQC2
 import QtQuick.Layouts
@@ -6,159 +7,89 @@ import org.kde.kirigamiaddons.formcard as FormCard
 
 QQC2.ScrollView {
     id: page
-
     property bool narrow: false
-    property string account: ""
     property var accounts: []
     signal action(string name, var data)
-
-    function accountTitle(account) {
-        if (!account)
-            return ""
-        if (account.name && account.email)
-            return account.name + " <" + account.email + ">"
-        return account.name || account.email || ""
-    }
-
-    function accountDescription(account) {
-        if (!account)
-            return ""
-        let parts = []
-        if (account.kind)
-            parts.push(account.kind)
-        if (account.email && account.name)
-            parts.push(account.email)
-        if (account.needsSignIn)
-            parts.push(qsTr("Sign-in needed"))
-        return parts.join(" · ")
-    }
 
     Layout.fillWidth: true
     Layout.fillHeight: true
     clip: true
     contentWidth: availableWidth
-    contentHeight: contentRoot.height
+    contentHeight: column.implicitHeight + 20
     QQC2.ScrollBar.horizontal.policy: QQC2.ScrollBar.AlwaysOff
-
     Kirigami.Theme.colorSet: Kirigami.Theme.Window
     Kirigami.Theme.inherit: false
-    background: Rectangle {
-        color: Kirigami.Theme.backgroundColor
-    }
+    background: Rectangle { color: Kirigami.Theme.backgroundColor }
 
-    Item {
-        id: contentRoot
-        width: page.availableWidth
-        height: column.implicitHeight + 4 + (page.narrow ? 14 : 18)
-
-        ColumnLayout {
-            id: column
-            x: Math.round((parent.width - width) / 2)
-            y: 4
-            width: Math.min(parent.width - 2 * (page.narrow ? 10 : 18), 540)
-            spacing: 0
-
-            SettingsSectionHeader {
-                text: qsTr("Accounts")
-            }
-
-            SettingsCard {
-                Repeater {
-                    model: page.accounts
-
-                    Item {
-                        id: accountRow
-                        required property var modelData
-                        required property int index
+    ColumnLayout {
+        id: column
+        width: Math.min(page.availableWidth - 2 * (page.narrow ? 10 : 18), 540)
+        x: Math.round((page.availableWidth - width) / 2)
+        y: 4
+        spacing: 0
+        Repeater {
+            model: page.accounts.length
+            ColumnLayout {
+                id: section
+                required property int index
+                readonly property var account: page.accounts[index]
+                Layout.fillWidth: true
+                spacing: 0
+                SettingsSectionHeader {
+                    text: section.account.displayName
+                    textFormat: Text.PlainText
+                }
+                SettingsCard {
+                    ColumnLayout {
                         Layout.fillWidth: true
-                        implicitHeight: rowLayout.implicitHeight + 20
-
+                        Layout.margins: 12
                         RowLayout {
-                            id: rowLayout
-                            anchors.fill: parent
-                            anchors.leftMargin: 14
-                            anchors.rightMargin: 14
-                            anchors.topMargin: 10
-                            anchors.bottomMargin: 10
-                            spacing: 12
-
-                            ColumnLayout {
+                            QQC2.Label { text: qsTr("Name") }
+                            QQC2.TextField {
                                 Layout.fillWidth: true
-                                spacing: 2
-
-                                QQC2.Label {
-                                    Layout.fillWidth: true
-                                    textFormat: Text.PlainText
-                                    text: page.accountTitle(accountRow.modelData)
-                                    elide: Text.ElideRight
-                                }
-                                QQC2.Label {
-                                    Layout.fillWidth: true
-                                    visible: text.length > 0
-                                    textFormat: Text.PlainText
-                                    text: page.accountDescription(accountRow.modelData)
-                                    color: Kirigami.Theme.disabledTextColor
-                                    elide: Text.ElideRight
+                                Accessible.name: qsTr("Name for %1").arg(section.account.email)
+                                placeholderText: section.account.email
+                                text: section.account.localName ?? ""
+                                onEditingFinished: {
+                                    if (text.trim() !== (section.account.localName ?? ""))
+                                        page.action("renameAccount", {account: section.account.key, name: text.trim()})
                                 }
                             }
-
-                            Kirigami.Icon {
-                                visible: !!(accountRow.modelData?.needsSignIn)
-                                source: "warning"
-                                color: Kirigami.Theme.neutralTextColor
-                                implicitWidth: 16
-                                implicitHeight: 16
-                                Layout.alignment: Qt.AlignVCenter
-                            }
                         }
-
-                        Rectangle {
-                            visible: accountRow.index < page.accounts.length - 1
-                            anchors.bottom: parent.bottom
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.leftMargin: 14
-                            anchors.rightMargin: 14
-                            height: 1
-                            color: Qt.alpha(Kirigami.Theme.textColor, Kirigami.Theme.backgroundColor.hslLightness > 0.5 ? 0.16 : 0.13)
-                        }
-                    }
-                }
-
-                QQC2.Label {
-                    visible: page.accounts.length === 0
-                    Layout.fillWidth: true
-                    Layout.margins: 14
-                    text: qsTr("No accounts added yet.")
-                    color: Kirigami.Theme.disabledTextColor
-                    wrapMode: Text.Wrap
-                }
-
-                FormCard.FormDelegateSeparator {}
-
-                FormCard.AbstractFormDelegate {
-                    Layout.fillWidth: true
-                    onClicked: page.action("manageAccounts", {
-                        account: page.account
-                    })
-
-                    contentItem: RowLayout {
-                        spacing: 12
-
-                        Kirigami.Icon {
-                            source: "user"
-                            implicitWidth: 16
-                            implicitHeight: 16
-                        }
-
                         QQC2.Label {
                             Layout.fillWidth: true
-                            textFormat: Text.PlainText
-                            text: qsTr("Manage Accounts…")
                             wrapMode: Text.Wrap
+                            text: qsTr("Optional. Shown in the sidebar and page titles instead of the address.")
+                            color: Kirigami.Theme.disabledTextColor
                         }
                     }
+                    FormCard.FormDelegateSeparator {}
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.margins: 10
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            QQC2.Label { text: qsTr("Gmail address") }
+                            QQC2.Label {
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: section.account.email
+                                color: Kirigami.Theme.disabledTextColor
+                                elide: Text.ElideMiddle
+                            }
+                        }
+                        QQC2.Button { text: qsTr("Remove Account…"); enabled: false }
+                    }
                 }
+            }
+        }
+        SettingsCard {
+            Layout.topMargin: 14
+            FormCard.FormButtonDelegate {
+                icon.name: "list-add"
+                text: qsTr("Add Google Account…")
+                enabled: false
             }
         }
     }

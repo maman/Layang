@@ -8,6 +8,8 @@ QQC2.ScrollView {
     id: page
 
     property bool narrow: false
+    property var senders: []
+    property int defaultSender: 0
     property int undoSendSeconds: 5
     signal action(string name, var data)
 
@@ -56,6 +58,15 @@ QQC2.ScrollView {
             }
 
             SettingsCard {
+                FormCard.FormComboBoxDelegate {
+                    Layout.fillWidth: true
+                    text: qsTr("Default sending account")
+                    description: qsTr("New messages from All Inboxes and other combined views start from this address. In one account's views they start from that account, and you can always change From while writing.")
+                    model: page.senders.map(s => s.name ? s.name + " <" + s.email + ">" : s.email)
+                    currentIndex: page.defaultSender
+                    onActivated: index => page.action("setSetting", {key: "sender", value: page.senders[index].id})
+                }
+                FormCard.FormDelegateSeparator {}
                 FormCard.FormComboBoxDelegate {
                     id: undoSendCombo
                     Layout.fillWidth: true

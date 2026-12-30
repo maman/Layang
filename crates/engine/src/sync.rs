@@ -103,6 +103,7 @@ pub enum Request {
         topic: String,
     },
     LabelsList,
+    SendAsList,
     ThreadsList {
         filter: Filter,
         max: u32,
@@ -151,7 +152,7 @@ impl Request {
     #[must_use]
     pub fn cost(&self) -> u32 {
         match self {
-            Request::Profile | Request::LabelsList => 1,
+            Request::Profile | Request::LabelsList | Request::SendAsList => 1,
             Request::HistoryList { .. } => 2,
             Request::MessagesList { .. } => 5,
             Request::ThreadsList { .. } | Request::ThreadModify { .. } => 10,
@@ -169,6 +170,9 @@ impl Request {
             Request::Profile => "profile?fields=historyId,emailAddress".to_owned(),
             Request::Watch { .. } => "watch?fields=expiration".to_owned(),
             Request::LabelsList => "labels?fields=labels(id,name,type,labelListVisibility)".to_owned(),
+            Request::SendAsList => {
+                "settings/sendAs?fields=sendAs(sendAsEmail,displayName,isPrimary,verificationStatus)".to_owned()
+            }
             Request::ThreadsList { filter, max, page_token } => format!(
                 "threads?{}&maxResults={max}&fields=threads(id),nextPageToken{}",
                 filter.param(),

@@ -1,9 +1,9 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtCore
 import QtQuick.Controls as QQC
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
-import org.kde.kirigamiaddons.components as Addons
 
 Kirigami.ApplicationWindow {
     id: window
@@ -17,9 +17,31 @@ Kirigami.ApplicationWindow {
     wideScreen: width >= 1000
     pageStack.globalToolBar.style: Kirigami.ApplicationHeaderStyle.None
     pageStack.defaultColumnWidth: 20 * Kirigami.Units.gridUnit
-    property string account: ""
+    property var accounts: []
+    property int scope: 0
+    readonly property var currentAccount: accounts.find(a => a.key === scope) ?? accounts[0]
+    readonly property string account: currentAccount?.email ?? ""
+    Settings {
+        id: preferences
+        category: "Composing"
+        property string sender: ""
+        property int undoSendSeconds: 5
+    }
+    readonly property var senders: {
+        const result = []
+        for (const a of accounts) {
+            const primary = a.aliases.find(s => s.email === a.email) ?? {email: a.email}
+            for (const s of [primary].concat(a.aliases.filter(s => s.email !== a.email))) {
+                if (s.email.includes("@")) result.push(Object.assign({}, s, {
+                    account: a.key, tint: a.tint, id: a.key + ":" + s.email
+                }))
+            }
+        }
+        return result
+    }
+    readonly property int defaultSender: Math.max(0, senders.findIndex(s => s.id === preferences.sender))
     property string folderId: "INBOX"
-    property var folders: []
+    readonly property var folders: currentAccount?.labels ?? []
     property string syncStatus: ""
     property string query: ""
     property bool searching: false
@@ -31,37 +53,39 @@ Kirigami.ApplicationWindow {
     readonly property bool reading: reader.thread >= 0
     readonly property var targets: threads.multi ? threads.selectedIds : reading ? [reader.thread] : []
 
-    function setFolders(labels) {
+    function setFolders(directory) {
         const icons = {
-            "INBOX": "mail-folder-inbox", "~primary": "mail-folder-inbox", "~social": "system-users",
+            "IMPORTANT": "mail-mark-important", "INBOX": "mail-folder-inbox", "~primary": "mail-folder-inbox", "~social": "system-users",
             "~promotions": "tag", "~updates": "view-refresh", "~forums": "dialog-messages",
             "STARRED": "rating-unrated", "~snoozed": "clock", "DRAFT": "document-edit",
             "SENT": "mail-send", "~all": "mail-folder-outbox", "SPAM": "mail-mark-junk", "TRASH": "edit-delete"
         }
         const colors = ["#4b87e9", "#15a768", "#f992b1", "#ffa83d", "#a881e1", "#ff5036"]
-        let custom = 0
-        for (const f of labels) {
-            f.category = ["~primary", "~social", "~promotions", "~updates", "~forums"].includes(f.id)
-            f.icon = icons[f.id] || ""
-            f.heading = f.id === "STARRED" ? qsTr("Favorites") : !f.icon && !custom ? qsTr("Labels") : ""
-            if (!f.icon)
-                f.tint = colors[custom++ % colors.length]
+        for (const a of directory) {
+            a.tint = ["#3daee9", "#926ac5", "#27ae60", "#f67400"][(a.key - 1) % 4]
+            let custom = 0
+            for (const f of a.labels) {
+                f.category = ["~primary", "~social", "~promotions", "~updates", "~forums"].includes(f.id)
+                f.icon = icons[f.id] || ""
+                if (!f.icon) f.tint = colors[custom++ % colors.length]
+            }
         }
-        folders = labels
+        accounts = directory
     }
     function deselect() {
         threads.selectedIds = []
         reader.select(null)
     }
-    function navigate(label) {
+    function navigate(label, key = scope) {
         if (sidebar.modal) sidebar.close()
         deselect()
         query = ""
         search.clear()
         searching = false
+        scope = key
         folderId = label
         threads.reset(0, true)
-        mailbox.folder(label)
+        mailbox.folder(label, scope)
         threads.forceActiveFocus()
     }
     function searchFor(text, remote) {
@@ -90,13 +114,32 @@ Kirigami.ApplicationWindow {
         if (sidebar.modal) sidebar.close()
         switch (name) {
         case "search": activateSearch(); break
+        case "compose": {
+            const from = scope ? senders.find(s => s.account === scope) : senders[defaultSender]
+            if (!from) {
+                showPassiveNotification(qsTr("Waiting for the sending address."))
+                break
+            }
+            const composer = composeWindow.createObject(window, {draft: {from, fromChoices: senders,
+                undoSendSeconds: preferences.undoSendSeconds}})
+            composer.requestActivate()
+            break
+        }
+        case "settings": case "accounts":
+            settings.active = true
+            if (name === "accounts") settings.item.showPage(name)
+            else if (settings.item.narrow) settings.item.showRoot()
+            settings.item.show()
+            settings.item.raise()
+            settings.item.requestActivate()
+            break
         case "about":
             about.active = true
             about.item.show()
             about.item.raise()
             about.item.requestActivate()
             break
-        case "reauth": onboarding.open("reauth", {email: account}); break
+        case "reauth": onboarding.open("reauth", {email: accounts[0]?.email, name: accounts[0]?.displayName}); break
         case "refresh": mailbox.refresh(); break
         case "labels": mailbox.selection_labels(JSON.stringify(targets)); break
         case "move": dialogs.open(name, {threads: targets, source: folderTitle}); break
@@ -134,6 +177,38 @@ Kirigami.ApplicationWindow {
         }
     }
     Component.onCompleted: navigate("INBOX")
+    Component {
+        id: composeWindow
+        ComposeWindow {
+            transientParent: window
+            accounts: window.accounts
+            width: Math.min(660, window.width)
+            height: window.wideScreen ? 580 : window.height
+            onSubmit: showPassiveNotification(qsTr("Sending is not available yet. Your message is still open."))
+            onDiscard: close()
+            onClosing: destroy()
+        }
+    }
+    Loader {
+        id: settings
+        active: false
+        sourceComponent: SettingsWindow {
+            transientParent: window
+            width: Math.min(window.width, 820)
+            height: Math.min(window.height, window.wideScreen ? 540 : 900)
+            account: window.scope ? window.account : ""
+            accounts: window.accounts
+            senders: window.senders
+            defaultSender: window.defaultSender
+            undoSendSeconds: preferences.undoSendSeconds
+            onAction: (name, data) => {
+                if (name === "renameAccount") mailbox.rename_account(data.account, data.name)
+                else if (name === "setSetting" && data.key === "sender") preferences.sender = data.value
+                else if (name === "setSetting" && data.key === "undoSendSeconds") preferences.undoSendSeconds = data.value
+                else showPassiveNotification(qsTr("This action is not available yet."))
+            }
+        }
+    }
     Loader {
         id: about
         active: false
@@ -169,14 +244,24 @@ Kirigami.ApplicationWindow {
             const e = JSON.parse(json)
             switch (e.type) {
             case "folders":
-                window.account = e.account
-                window.setFolders(e.labels)
+                window.setFolders(e.accounts)
                 break
             case "folder":
                 if (e.label === window.viewId) threads.reset(e.count, false)
                 break
             case "page":
                 if (e.label === window.viewId) {
+                    for (const row of e.rows) {
+                        const owner = window.accounts.find(a => a.key === row.account)
+                        const people = row.participants.match(/(?:"(?:[^"\\]|\\.)*"|[^,"]+)+/g) ?? []
+                        row.participants = people.map(person => {
+                            const parts = person.trim().match(/^(.*?)\s*<([^>]+)>$/)
+                            const email = (parts?.[2] ?? person).trim().toLowerCase()
+                            if (email === owner?.email.toLowerCase() || owner?.aliases.some(a => a.email.toLowerCase() === email))
+                                return qsTr("me")
+                            return parts ? parts[1].replace(/^"|"$/g, "") || parts[2] : person.trim()
+                        }).join(", ")
+                    }
                     threads.receive(e.offset, e.rows)
                     if (window.reading) reader.row = e.rows.find(row => row.thread === reader.thread) ?? reader.row
                 }
@@ -249,7 +334,7 @@ Kirigami.ApplicationWindow {
     }
     Kirigami.Action {
         id: newMessage
-        text: qsTr("New Message")
+        text: qsTr("Compose")
         icon.name: "mail-message-new"
         shortcut: "Ctrl+N"
         onTriggered: window.command("compose")
@@ -273,14 +358,13 @@ Kirigami.ApplicationWindow {
     }
     globalDrawer: Sidebar {
         id: sidebar
-        folders: window.folders
+        accounts: window.accounts
         folderId: window.folderId
-        account: window.account
-        needsAuth: window.syncStatus === "auth"
+        scope: window.scope
         compose: newMessage
         modal: !window.wideScreen
         onModalChanged: drawerOpen = !modal && window.syncStatus !== "firstRun"
-        onNavigate: label => window.navigate(label)
+        onNavigate: (label, key) => window.navigate(label, key)
         onCommand: (name, data) => window.command(name, data)
     }
     component Tool: QQC.ToolButton {
@@ -337,13 +421,26 @@ Kirigami.ApplicationWindow {
                             }
                         }
                     }
-                    QQC.Label {
+                    RowLayout {
                         Layout.leftMargin: 4
                         Layout.fillWidth: true
-                        text: threads.multi ? qsTr("%1 Selected").arg(threads.selectedIds.length) : window.folderTitle
-                        textFormat: Text.PlainText
-                        elide: Text.ElideRight
-                        font.pixelSize: threads.multi ? 15 : 18
+                        QQC.Label {
+                            Layout.minimumWidth: 0
+                            text: threads.multi ? qsTr("%1 Selected").arg(threads.selectedIds.length) : window.folderTitle
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
+                            font.pixelSize: threads.multi ? 15 : 18
+                        }
+                        QQC.Label {
+                            Layout.fillWidth: true
+                            visible: window.wideScreen && !threads.multi
+                            text: "· " + (window.scope ? window.currentAccount?.displayName ?? "" : qsTr("All Accounts"))
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
+                            color: window.secondary
+                            font.pixelSize: 12
+                        }
+                        Item { visible: !window.wideScreen || threads.multi; Layout.fillWidth: true }
                     }
                     Tool { visible: threads.multi; icon.name: "archive-insert"; text: qsTr("Archive"); onClicked: window.change("archive") }
                     Tool { visible: threads.multi; icon.name: "edit-delete"; text: qsTr("Delete"); onClicked: window.change("delete") }
@@ -398,7 +495,7 @@ Kirigami.ApplicationWindow {
             }
             SyncBanner {
                 Layout.fillWidth: true
-                account: window.account
+                account: window.accounts[0]?.displayName ?? ""
                 problem: window.syncStatus
                 onRetry: mailbox.refresh()
                 onSignIn: window.command("reauth")
@@ -409,7 +506,7 @@ Kirigami.ApplicationWindow {
                 ThreadList {
                     id: threads
                     anchors.fill: parent
-                    folders: window.folders
+                    accounts: window.accounts
                     secondary: window.secondary
                     selectedThread: reader.thread
                     onChosen: row => reader.select(row)
@@ -425,14 +522,20 @@ Kirigami.ApplicationWindow {
                     folderId: window.folderId
                     folderTitle: window.folderTitle
                     query: window.query
-                    hasSnoozed: window.folders.some(f => f.id === "~snoozed" && f.total > 0)
+                    hasSnoozed: window.accounts.some(a => (!window.scope || a.key === window.scope)
+                        && a.labels.some(f => f.id === "~snoozed" && f.total > 0))
                     onShowSnoozed: window.navigate("~snoozed")
                     onSearchGmail: window.searchFor(window.query, true)
                 }
-                Addons.FloatingButton {
+                QQC.RoundButton {
                     visible: !window.wideScreen && !threads.multi
                     anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 16
                     action: newMessage
+                    display: QQC.AbstractButton.IconOnly
+                    width: 52; height: 52
+                    highlighted: true
+                    icon.color: palette.highlightedText
+                    background: Rectangle { radius: width / 2; color: parent.down ? parent.palette.dark : parent.palette.highlight }
                 }
             }
         }
@@ -447,12 +550,18 @@ Kirigami.ApplicationWindow {
                 Layout.preferredHeight: 46
                 RowLayout {
                     id: readerTools
-                    readonly property bool expanded: window.wideScreen && width >= (reader.mailingList ? 720 : 610)
+                    readonly property bool expanded: window.wideScreen && width >= 540
+                    readonly property real remaining: width - reply.implicitWidth - replyAll.implicitWidth - forward.implicitWidth
+                        - archive.implicitWidth - remove.implicitWidth - overflow.implicitWidth - separator.implicitWidth - 24
+                    readonly property real extra: remaining - (unsubscribe.visible ? unsubscribe.implicitWidth : 0)
                     readonly property int buttonDisplay: expanded ? QQC.AbstractButton.TextBesideIcon : QQC.AbstractButton.IconOnly
-                    component ReplyTool: Tool {
+                    component ReaderTool: Tool {
+                        display: readerTools.buttonDisplay
+                        implicitWidth: readerTools.expanded ? implicitBackgroundWidth - 10 : implicitHeight
+                    }
+                    component ReplyTool: ReaderTool {
                         required property string operation
                         visible: window.wideScreen && reader.hasConversation && reader.messages.length > 0
-                        display: readerTools.buttonDisplay
                         onClicked: reader.action(operation, {thread: reader.thread, id: reader.latestId()})
                     }
                     anchors.fill: parent
@@ -460,27 +569,28 @@ Kirigami.ApplicationWindow {
                     visible: window.reading
                     spacing: 2
                     Tool { visible: !window.wideScreen; icon.name: "go-previous"; text: qsTr("Back"); onClicked: window.deselect() }
-                    ReplyTool { operation: "reply"; icon.name: "mail-reply-sender"; text: qsTr("Reply") }
-                    ReplyTool { operation: "replyAll"; icon.name: "mail-reply-all"; text: qsTr("Reply All") }
-                    ReplyTool { operation: "forward"; icon.name: "mail-forward"; text: qsTr("Forward") }
+                    ReplyTool { id: reply; operation: "reply"; icon.name: "mail-reply-sender"; text: qsTr("Reply") }
+                    ReplyTool { id: replyAll; operation: "replyAll"; icon.name: "mail-reply-all"; text: qsTr("Reply All") }
+                    ReplyTool { id: forward; operation: "forward"; icon.name: "mail-forward"; text: qsTr("Forward") }
                     QQC.Label { Layout.fillWidth: true; text: window.wideScreen ? "" : reader.subject; textFormat: Text.PlainText; elide: Text.ElideRight }
-                    QQC.ToolButton { visible: readerTools.expanded && reader.mailingList && !reader.spam; text: qsTr("Unsubscribe"); onClicked: window.command("unsubscribe") }
-                    Tool { visible: !reader.spam; icon.name: "archive-insert"; text: qsTr("Archive"); enabled: !!reader.row?.inbox; display: readerTools.buttonDisplay; onClicked: window.change("archive") }
-                    Tool { visible: reader.spam; icon.name: "mail-folder-inbox"; text: qsTr("Not Spam"); display: readerTools.buttonDisplay; onClicked: window.change("notSpam") }
-                    Tool { icon.name: "edit-delete"; text: qsTr("Delete"); onClicked: window.change("delete") }
-                    Tool { visible: readerTools.expanded && !reader.spam; icon.name: "clock"; text: qsTr("Snooze"); onClicked: window.command("snooze") }
-                    Tool { visible: readerTools.expanded && !reader.spam; icon.name: "tag"; text: qsTr("Label"); onClicked: window.command("labels") }
-                    Tool { visible: readerTools.expanded && !reader.spam; icon.name: "mail-mark-unread"; text: qsTr("Mark as Unread"); onClicked: window.change("unread") }
-                    QQC.ToolSeparator { visible: window.wideScreen }
+                    QQC.ToolButton { id: unsubscribe; visible: readerTools.expanded && reader.mailingList && !reader.spam && readerTools.remaining >= implicitWidth; text: qsTr("Unsubscribe"); onClicked: window.command("unsubscribe") }
+                    ReaderTool { id: archive; visible: !reader.spam; icon.name: "archive-insert"; text: qsTr("Archive"); enabled: !!reader.row?.inbox; onClicked: window.change("archive") }
+                    ReaderTool { visible: reader.spam; icon.name: "mail-folder-inbox"; text: qsTr("Not Spam"); onClicked: window.change("notSpam") }
+                    ReaderTool { id: remove; icon.name: "edit-delete"; text: qsTr("Delete"); onClicked: window.change("delete") }
+                    ReaderTool { id: snooze; visible: readerTools.expanded && !reader.spam && readerTools.extra >= implicitWidth; icon.name: "clock"; text: qsTr("Snooze"); onClicked: window.command("snooze") }
+                    ReaderTool { id: label; visible: snooze.visible && readerTools.extra >= snooze.implicitWidth + implicitWidth; icon.name: "tag"; text: qsTr("Label"); onClicked: window.command("labels") }
+                    ReaderTool { id: unread; visible: label.visible && readerTools.extra >= snooze.implicitWidth + label.implicitWidth + implicitWidth; icon.name: "mail-mark-unread"; text: qsTr("Mark as Unread"); onClicked: window.change("unread") }
+                    QQC.ToolSeparator { id: separator; visible: window.wideScreen }
                     Tool {
+                        id: overflow
                         icon.name: "overflow-menu"; text: qsTr("More actions")
                         onClicked: more.popup()
                         QQC.Menu {
                             id: more
-                            QQC.MenuItem { visible: !readerTools.expanded && reader.mailingList && !reader.spam; text: qsTr("Unsubscribe"); onTriggered: window.command("unsubscribe") }
-                            QQC.MenuItem { visible: !readerTools.expanded && !reader.spam; text: qsTr("Snooze…"); onTriggered: window.command("snooze") }
-                            QQC.MenuItem { visible: !readerTools.expanded && !reader.spam; text: qsTr("Apply Labels…"); onTriggered: window.command("labels") }
-                            QQC.MenuItem { text: qsTr("Mark as Unread"); onTriggered: window.change("unread") }
+                            QQC.MenuItem { visible: !unsubscribe.visible && reader.mailingList && !reader.spam; text: qsTr("Unsubscribe"); onTriggered: window.command("unsubscribe") }
+                            QQC.MenuItem { visible: !snooze.visible && !reader.spam; text: qsTr("Snooze…"); onTriggered: window.command("snooze") }
+                            QQC.MenuItem { visible: !label.visible && !reader.spam; text: qsTr("Apply Labels…"); onTriggered: window.command("labels") }
+                            QQC.MenuItem { visible: !unread.visible; text: qsTr("Mark as Unread"); onTriggered: window.change("unread") }
                             QQC.MenuItem { text: qsTr("Move To…"); onTriggered: window.command("move") }
                             QQC.MenuItem { visible: !reader.spam; text: qsTr("Report Spam"); onTriggered: window.change("spam") }
                         }
@@ -492,7 +602,7 @@ Kirigami.ApplicationWindow {
                 Layout.fillWidth: true; Layout.fillHeight: true
                 showReplyBar: !window.wideScreen
                 visible: !threads.multi
-                folders: window.folders
+                folders: window.accounts.find(a => a.key === reader.row?.account)?.labels ?? window.folders
                 secondary: window.secondary
                 onAction: (name, data) => {
                     if (name === "findInAllMail") window.navigate("~all")

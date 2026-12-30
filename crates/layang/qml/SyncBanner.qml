@@ -21,7 +21,7 @@ Kirigami.InlineMessage {
         case "quota": return qsTr("Gmail is limiting how often Layang can sync. New mail may arrive a few minutes late; everything else works.")
         case "keyring": return qsTr("Layang couldn't open your keyring, so new mail and sending are paused.")
         case "portal": return qsTr("Layang needs a keyring app such as KWallet or GNOME Keyring to check your mail.")
-        case "auth": return qsTr("%1 needs you to sign in again. New mail for it is paused.").arg(account)
+        case "auth": return qsTr("The %1 account needs you to sign in again. New mail for it is paused.").arg(account)
         default: return ""
         }
     }

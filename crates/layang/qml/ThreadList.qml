@@ -6,7 +6,7 @@ import org.kde.kirigami as Kirigami
 
 ListView {
     id: list
-    required property var folders
+    required property var accounts
     required property color secondary
     required property double selectedThread
     property var selectedIds: []
@@ -160,7 +160,8 @@ ListView {
         readonly property bool selected: loaded && (list.multi ? list.selectedIds.includes(row.thread)
                                                               : list.selectedThread === row.thread)
         readonly property bool unread: loaded && row.unread
-        readonly property var tags: loaded ? list.folders.filter(f => !f.icon && row.labels.includes(f.name)) : []
+        readonly property var owner: list.accounts.find(a => a.key === cell.row?.account)
+        readonly property var tags: owner?.labels.filter(f => !f.icon && row.labels.includes(f.name)) ?? []
         width: list.width
         height: list.rowHeight
         clip: true
@@ -191,13 +192,13 @@ ListView {
             visible: !cell.loaded
         }
         Rectangle {
-            visible: !!cell.row?.accountColor
+            visible: list.accounts.length > 1 && !!cell.owner
             x: 9
             y: 11
             width: 3
             height: cell.height - 2 * y
             radius: 2
-            color: cell.row?.accountColor || "transparent"
+            color: cell.owner?.tint ?? "transparent"
         }
         MouseArea {
             anchors.fill: parent
@@ -258,8 +259,7 @@ ListView {
                 }
                 QQC.Label {
                     Layout.minimumWidth: 0
-                    Layout.fillWidth: true
-                    Layout.maximumWidth: implicitWidth
+                    Layout.fillWidth: false
                     textFormat: Text.PlainText
                     text: cell.row?.participants ?? ""
                     elide: Text.ElideRight

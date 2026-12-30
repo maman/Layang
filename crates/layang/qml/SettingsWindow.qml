@@ -18,6 +18,8 @@ Kirigami.ApplicationWindow {
 
     // Backend state. Keep these bound to the real settings store in the app.
     property var accounts: []
+    property var senders: []
+    property int defaultSender: 0
     property var labels: []
     property bool notificationsEnabled: true
     property bool pushAvailable: false
@@ -331,7 +333,6 @@ Kirigami.ApplicationWindow {
                             SettingsAccountsPage {
                                 id: accountsPage
                                 narrow: settingsWindow.narrow
-                                account: settingsWindow.account
                                 accounts: settingsWindow.accounts
                                 onAction: (name, data) => settingsWindow.action(name, data)
                             }
@@ -339,6 +340,8 @@ Kirigami.ApplicationWindow {
                             SettingsComposingPage {
                                 id: composingPage
                                 narrow: settingsWindow.narrow
+                                senders: settingsWindow.senders
+                                defaultSender: settingsWindow.defaultSender
                                 undoSendSeconds: settingsWindow.undoSendSeconds
                                 onAction: (name, data) => settingsWindow.action(name, data)
                             }

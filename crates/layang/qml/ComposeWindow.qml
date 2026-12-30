@@ -13,6 +13,7 @@ Kirigami.ApplicationWindow {
     pageStack.globalToolBar.style: Kirigami.ApplicationHeaderStyle.None
 
     property var draft
+    property var accounts: []
     signal submit(var draft, string mode, double when)
     signal saveDraft(var draft)
     signal discard()
@@ -25,6 +26,7 @@ Kirigami.ApplicationWindow {
             objectName: "composeForm"
             anchors.fill: parent
             draft: window.draft
+            accounts: window.accounts
             onSubmit: (draft, mode, when) => window.submit(draft, mode, when)
             onSaveDraft: draft => window.saveDraft(draft)
             onDiscard: window.discard()

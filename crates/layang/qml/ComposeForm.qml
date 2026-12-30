@@ -12,6 +12,7 @@ Item {
     // Incoming draft. The component keeps its own editing state and emits a
     // complete snapshot through saveDraft() and submit().
     property var draft
+    property var accounts: []
     property bool inline: false
 
     signal submit(var draft, string mode, double when)
@@ -103,7 +104,7 @@ Item {
     readonly property int fromIndex: {
         const email = emailOf(fromChoice)
         for (let i = 0; i < fromOptions.length; ++i) {
-            if (emailOf(fromOptions[i].raw) === email && email !== "")
+            if (emailOf(fromOptions[i].raw) === email && email !== "" && fromOptions[i].raw.account === fromChoice.account)
                 return i
         }
         return fromOptions.length ? 0 : -1
@@ -374,14 +375,14 @@ Item {
                 inReplyTo = String(data.inReplyTo ?? "")
             if (data.references !== undefined)
                 references = String(data.references ?? "")
-            if (Array.isArray(data.fromChoices) && data.fromChoices.length) {
+            if (data.fromChoices?.length) {
                 const next = []
                 for (let i = 0; i < data.fromChoices.length; ++i)
                     next.push(copyObject(data.fromChoices[i]))
                 fromChoices = next
                 const currentEmail = emailOf(fromChoice)
                 for (let i = 0; i < fromChoices.length; ++i) {
-                    if (emailOf(fromChoices[i]) === currentEmail) {
+                    if (emailOf(fromChoices[i]) === currentEmail && fromChoices[i].account === fromChoice?.account) {
                         fromChoice = fromChoices[i]
                         break
                     }
@@ -407,7 +408,7 @@ Item {
         extraFields = extras
 
         const choices = []
-        if (Array.isArray(value.fromChoices)) {
+        if (value.fromChoices?.length) {
             for (let i = 0; i < value.fromChoices.length; ++i)
                 choices.push(copyObject(value.fromChoices[i]))
         }
@@ -419,7 +420,7 @@ Item {
             const wanted = emailOf(chosen)
             let matched = false
             for (let i = 0; i < choices.length; ++i) {
-                if (wanted !== "" && emailOf(choices[i]) === wanted) {
+                if (wanted !== "" && emailOf(choices[i]) === wanted && choices[i].account === chosen.account) {
                     chosen = choices[i]
                     matched = true
                     break
@@ -1066,13 +1067,11 @@ Item {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             Layout.rightMargin: root.narrow ? 10 : 12
-                            QQC.ComboBox {
+                            QQC.Button {
                                 id: fromCombo
                                 anchors.verticalCenter: parent.verticalCenter
-                                model: root.fromOptions
-                                textRole: "label"
+                                Accessible.name: qsTr("Send From")
                                 enabled: root.fromOptions.length > 1
-                                currentIndex: root.fromIndex
                                 implicitHeight: 28
                                 leftPadding: 8
                                 rightPadding: 8
@@ -1080,12 +1079,7 @@ Item {
                                 bottomPadding: 0
                                 Layout.maximumWidth: parent.width
                                 width: Math.min(implicitWidth, parent.width)
-                                onActivated: index => {
-                                    if (index >= 0 && index < root.fromOptions.length) {
-                                        root.fromChoice = root.fromOptions[index].raw
-                                        root.scheduleSave()
-                                    }
-                                }
+                                onClicked: fromMenu.open()
                                 background: Rectangle {
                                     radius: 5
                                     color: root.buttonColor
@@ -1120,12 +1114,59 @@ Item {
                                         Layout.preferredHeight: 16
                                     }
                                 }
-                                indicator: Item {}
-                                delegate: QQC.ItemDelegate {
-                                    required property var modelData
-                                    required property int index
-                                    width: ListView.view ? ListView.view.width : implicitWidth
-                                    text: modelData.label
+                                QQC.Menu {
+                                    id: fromMenu
+                                    width: Math.min(406, root.width - 20)
+                                    x: Math.min(0, fromCombo.parent.width - width)
+                                    y: fromCombo.height
+                                    Repeater {
+                                        model: root.fromOptions.length ? [root.fromOptions[root.fromIndex]].concat(root.fromOptions) : []
+                                        delegate: QQC.MenuItem {
+                                            id: choice
+                                            required property int index
+                                            required property var modelData
+                                            readonly property bool first: index === 1 || (index > 1 && root.fromOptions[index - 2].raw.account !== modelData.raw.account)
+                                            topPadding: first ? 30 : 5
+                                            bottomPadding: 5
+                                            text: modelData.label
+                                            Kirigami.Separator { visible: choice.first; width: parent.width; y: 3 }
+                                            QQC.Label {
+                                                visible: choice.first
+                                                x: choice.leftPadding; y: 7
+                                                width: choice.availableWidth
+                                                text: root.accounts.find(a => a.key === choice.modelData.raw.account)?.displayName ?? ""
+                                                textFormat: Text.PlainText
+                                                elide: Text.ElideMiddle
+                                                font.bold: true
+                                                font.pixelSize: 12
+                                            }
+                                            contentItem: RowLayout {
+                                                spacing: 8
+                                                Avatar {
+                                                    name: choice.modelData.name || choice.modelData.email
+                                                    size: 22
+                                                    border.color: choice.modelData.raw.tint ?? "transparent"
+                                                    border.width: 2
+                                                }
+                                                QQC.Label {
+                                                    Layout.fillWidth: true
+                                                    textFormat: Text.PlainText
+                                                    text: choice.text
+                                                    elide: Text.ElideMiddle
+                                                }
+                                                Kirigami.Icon {
+                                                    visible: choice.index === 0 || choice.index === root.fromIndex + 1
+                                                    source: "dialog-ok"
+                                                    implicitWidth: 16; implicitHeight: 16
+                                                }
+                                            }
+                                            onTriggered: {
+                                                fromMenu.close()
+                                                root.fromChoice = modelData.raw
+                                                root.scheduleSave()
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1768,7 +1809,6 @@ Item {
                 spacing: 2
 
                 QQC.ComboBox {
-                    id: styleCombo
                     model: [
                         { key: "paragraph", label: qsTr("Paragraph") },
                         { key: "heading", label: qsTr("Heading") },
@@ -1777,39 +1817,6 @@ Item {
                     textRole: "label"
                     currentIndex: 0
                     implicitHeight: 26
-                    leftPadding: 8
-                    rightPadding: 6
-                    topPadding: 0
-                    bottomPadding: 0
-                    background: Rectangle {
-                        radius: 5
-                        color: root.buttonColor
-                        border.width: 1
-                        border.color: root.buttonBorderColor
-                    }
-                    contentItem: RowLayout {
-                        spacing: 8
-                        QQC.Label {
-                            Layout.fillWidth: true
-                            text: styleCombo.currentIndex >= 0 && styleCombo.model.length > styleCombo.currentIndex ? styleCombo.model[styleCombo.currentIndex].label : qsTr("Paragraph")
-                            textFormat: Text.PlainText
-                            color: root.textColor
-                            elide: Text.ElideRight
-                        }
-                        Kirigami.Icon {
-                            source: "go-down"
-                            color: root.textColor
-                            Layout.preferredWidth: 14
-                            Layout.preferredHeight: 14
-                        }
-                    }
-                    indicator: Item {}
-                    delegate: QQC.ItemDelegate {
-                        required property var modelData
-                        required property int index
-                        width: ListView.view ? ListView.view.width : implicitWidth
-                        text: modelData.label
-                    }
                     onActivated: index => {
                         if (index >= 0 && index < model.length)
                             root.setParagraphStyle(model[index].key)

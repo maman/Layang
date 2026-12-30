@@ -32,6 +32,8 @@ CREATE INDEX IF NOT EXISTS msg_by_thread ON message(thread_key, internal_ts);
 CREATE TABLE IF NOT EXISTS history_cursor(account_key INTEGER PRIMARY KEY, history_id INT);
 CREATE TABLE IF NOT EXISTS view_count(account_key INT, view TEXT, threads INT, unread INT,
   complete INT, PRIMARY KEY (account_key, view)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS account(added INTEGER PRIMARY KEY, account_key INT NOT NULL UNIQUE, display_name TEXT);
+INSERT OR IGNORE INTO account(account_key) SELECT DISTINCT account_key FROM view_count ORDER BY account_key;
 CREATE TABLE IF NOT EXISTS pending_op(op_id INTEGER PRIMARY KEY AUTOINCREMENT, account_key INT, thread_key INT,
   payload TEXT, state INT, not_before INT, attempts INT);
 CREATE INDEX IF NOT EXISTS op_due ON pending_op(state, not_before) WHERE state < 2;
@@ -136,6 +138,7 @@ type Reply<T> = mpsc::Sender<Result<T>>;
 /// Requests the store thread serves, in arrival order.
 enum StoreMsg {
     AddAccount { account: AccountKey, reply: Reply<()> },
+    RenameAccount { account: AccountKey, name: String, reply: Reply<()> },
     Sync { batch: SyncBatch, reply: Reply<()> },
     Intent { account: AccountKey, thread: ThreadKey, intent: Intent, now: i64, reply: Reply<Option<OpId>> },
     Undo { op_id: OpId, reply: Reply<Option<OpId>> },
@@ -215,6 +218,10 @@ impl Store {
 
     pub fn add_account(&self, account: AccountKey) -> Result<()> {
         self.call(|reply| StoreMsg::AddAccount { account, reply })
+    }
+
+    pub fn rename_account(&self, account: AccountKey, name: &str) -> Result<()> {
+        self.call(|reply| StoreMsg::RenameAccount { account, name: name.trim().to_owned(), reply })
     }
 
     pub fn apply_sync(&self, batch: SyncBatch) -> Result<()> {
@@ -303,6 +310,13 @@ impl Writer {
         // A dropped reply receiver only means the caller stopped waiting.
         match msg {
             StoreMsg::AddAccount { account, reply } => drop(reply.send(self.add_account(account))),
+            StoreMsg::RenameAccount { account, name, reply } => {
+                let result = self.conn.execute(
+                    "UPDATE account SET display_name=NULLIF(?1, '') WHERE account_key=?2",
+                    params![name, account.0],
+                );
+                drop(reply.send(result.map(|_| ()).map_err(Into::into)));
+            }
             StoreMsg::Sync { batch, reply } => drop(reply.send(self.apply_sync(&batch))),
             StoreMsg::Intent { account, thread, intent, now, reply } => {
                 drop(reply.send(self.intent(account, thread, intent, now)));
@@ -361,6 +375,7 @@ impl Writer {
 
     fn add_account(&mut self, account: AccountKey) -> Result<()> {
         let tx = self.conn.transaction()?;
+        tx.execute("INSERT OR IGNORE INTO account(account_key) VALUES (?1)", [account.0])?;
         for view in View::ALL {
             tx.execute(
                 "INSERT OR IGNORE INTO view_count VALUES (?1, ?2, 0, 0, 0)",
@@ -934,6 +949,18 @@ impl Reader {
         Ok(Reader { conn })
     }
 
+    pub fn accounts(&self) -> Result<Vec<(AccountKey, Option<String>)>> {
+        let mut stmt = self.conn.prepare_cached("SELECT account_key, display_name FROM account ORDER BY added")?;
+        let rows = stmt.query_map([], |r| Ok((AccountKey(r.get(0)?), r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn thread_account(&self, thread: ThreadKey) -> Result<AccountKey> {
+        Ok(self.conn.query_row("SELECT account_key FROM thread WHERE thread_key=?1", [thread.0], |r| {
+            Ok(AccountKey(r.get(0)?))
+        })?)
+    }
+
     /// Snapshot the current folder for Select All without materializing its message previews.
     pub fn folder_threads(&self, account: AccountKey, label: &str) -> Result<Vec<ThreadKey>> {
         let mut stmt = self.conn.prepare_cached(
@@ -945,16 +972,22 @@ impl Reader {
     }
 
     /// A scrollbar jump needs an index position, not every thread before it.
-    pub fn page_at(&self, account: AccountKey, label: &str, offset: u32, limit: usize) -> Result<Vec<ThreadRow>> {
+    pub fn page_at(&self, accounts: &[AccountKey], label: &str, offset: u32, limit: usize) -> Result<Vec<ThreadRow>> {
+        if accounts.is_empty() {
+            return Ok(Vec::new());
+        }
         let after = if offset == 0 {
             None
         } else {
+            let keys = accounts.iter().map(|a| a.0.to_string()).collect::<Vec<_>>().join(",");
             let cursor = self
                 .conn
                 .query_row(
-                    "SELECT sort_ts, thread_key FROM thread_label WHERE account_key=?1 AND label_id=?2
-                 ORDER BY sort_ts DESC, thread_key DESC LIMIT 1 OFFSET ?3",
-                    params![account.0, label, offset - 1],
+                    &format!(
+                        "SELECT sort_ts, thread_key FROM thread_label WHERE account_key IN ({keys}) AND label_id=?1
+                 ORDER BY sort_ts DESC, thread_key DESC LIMIT 1 OFFSET ?2"
+                    ),
+                    params![label, offset - 1],
                     |r| Ok(PageCursor { sort_ts: r.get(0)?, thread: ThreadKey(r.get(1)?) }),
                 )
                 .optional()?;
@@ -963,7 +996,7 @@ impl Reader {
             }
             cursor
         };
-        self.page(account, label, after, limit)
+        self.unified_page(accounts, label, after, limit)
     }
 
     /// Cached thread and unread totals, including ordinary Gmail labels.

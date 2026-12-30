@@ -50,11 +50,12 @@ Item {
             Layout.alignment: Qt.AlignVCenter
             implicitWidth: 26
             implicitHeight: 26
-            display: QQC.AbstractButton.IconOnly
-            icon.name: hovered ? "window-close" : "window-close-symbolic"
-            icon.width: 16
-            icon.height: 16
-            icon.color: palette.windowText
+            padding: 5
+            contentItem: Kirigami.Icon {
+                source: "window-close"
+                isMask: true
+                color: closeButton.palette.windowText
+            }
             text: qsTr("Close")
             Accessible.name: qsTr("Close")
             background: Rectangle {

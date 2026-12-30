@@ -77,14 +77,12 @@ Item {
             signal play()
             visible: root.inbox
             anchors.horizontalCenter: parent.horizontalCenter
-            width: 120
-            height: 100
+            width: 96
+            height: 80
 
             Item {
                 width: 96
                 height: 80
-                scale: 1.25
-                transformOrigin: Item.TopLeft
 
                 Repeater {
                     model: [["#3daee9", 14, 20, -30], ["#27ae60", 26, 10, 25],
@@ -174,8 +172,8 @@ Item {
             width: parent.width
             type: root.inbox || root.searching ? Kirigami.PlaceholderMessage.Actionable : Kirigami.PlaceholderMessage.Informational
             icon.name: root.inbox ? "" : root.searching ? "search-symbolic" : root.systemFolder ? "mail-folder-inbox-symbolic" : "tag-symbolic"
-            icon.width: 64
-            icon.height: 64
+            icon.width: 96
+            icon.height: 96
             text: {
                 if (root.searching)
                     return qsTr("No results in downloaded mail")

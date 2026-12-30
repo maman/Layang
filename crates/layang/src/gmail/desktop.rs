@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use cxx_qt::{CxxQtThread, CxxQtType, Initialize, Threading};
 use cxx_qt_lib::QString;
-use engine::model::{INBOX, Intent, LabelChange, Labels, OpId, StoreEvent, ThreadKey, ThreadRow};
+use engine::model::{AccountKey, INBOX, Intent, LabelChange, Labels, OpId, StoreEvent, ThreadKey, ThreadRow};
 use engine::oauth::{self, OAuthError};
 use engine::store::{Reader, Store};
 use engine::sync::{self, ApiError, Request};
@@ -30,7 +30,9 @@ mod ffi {
         #[qsignal]
         fn update(self: Pin<&mut Mailbox>, json: &QString);
         #[qinvokable]
-        fn folder(self: &Mailbox, label: &QString);
+        fn folder(self: &Mailbox, label: &QString, account: i64);
+        #[qinvokable]
+        fn rename_account(self: &Mailbox, account: i64, name: &QString);
         #[qinvokable]
         fn page(self: &Mailbox, offset: u32);
         #[qinvokable]
@@ -60,7 +62,8 @@ mod ffi {
 }
 
 enum Command {
-    Folder(String, u64),
+    Folder(String, i64, u64),
+    Rename(AccountKey, String),
     Search(String, bool, u64),
     Results(Vec<String>, u64),
     Page(u32),
@@ -106,10 +109,13 @@ impl ffi::Mailbox {
             let _ = tx.send(command);
         }
     }
-    fn folder(&self, label: &QString) {
+    fn folder(&self, label: &QString, account: i64) {
         self.selection.fetch_add(1, Ordering::Relaxed);
         let view = self.view.fetch_add(1, Ordering::Relaxed) + 1;
-        self.send(Command::Folder(label.to_string(), view));
+        self.send(Command::Folder(label.to_string(), account, view));
+    }
+    fn rename_account(&self, account: i64, name: &QString) {
+        self.send(Command::Rename(AccountKey(account), name.to_string()));
     }
     fn search(&self, query: &QString, server: bool) {
         self.selection.fetch_add(1, Ordering::Relaxed);
@@ -217,9 +223,16 @@ fn failure_state(error: ApiError) -> &'static str {
     }
 }
 
-fn deliver(ui: &Ui, reader: &Reader, id: String, generation: u64, body: Option<(Option<String>, String)>) {
+fn deliver(
+    ui: &Ui,
+    reader: &Reader,
+    account: AccountKey,
+    id: String,
+    generation: u64,
+    body: Option<(Option<String>, String)>,
+) {
     let attachments: Vec<_> = reader
-        .attachments(ACCOUNT, &id)
+        .attachments(account, &id)
         .unwrap_or_default()
         .into_iter()
         .filter(|a| !a.name.is_empty())
@@ -286,7 +299,10 @@ fn serve(
         view: 0,
         matches: Vec::new(),
         server_ids: Vec::new(),
-        names: Vec::new(),
+        names: std::collections::BTreeMap::new(),
+        scope: None,
+        accounts: Vec::new(),
+        opened: ACCOUNT,
         undo: Batch::default(),
         network: tx,
     };
@@ -387,7 +403,10 @@ struct Cache {
     view: u64,
     matches: Vec<ThreadRow>,
     server_ids: Vec<String>,
-    names: Vec<(String, String)>,
+    names: std::collections::BTreeMap<AccountKey, Vec<(String, String)>>,
+    scope: Option<AccountKey>,
+    accounts: Vec<AccountKey>,
+    opened: AccountKey,
     undo: Batch,
     network: mpsc::Sender<Network>,
 }
@@ -396,7 +415,8 @@ impl Cache {
     fn selection_labels(&self, ui: &Ui, threads: &[i64]) -> engine::store::Result<()> {
         let mut counts = std::collections::BTreeMap::new();
         for &key in threads {
-            for id in self.reader.thread_labels(ACCOUNT, ThreadKey(key))? {
+            let owner = self.reader.thread_account(ThreadKey(key))?;
+            for id in self.reader.thread_labels(owner, ThreadKey(key))? {
                 *counts.entry(id).or_insert(0_usize) += 1;
             }
         }
@@ -404,9 +424,24 @@ impl Cache {
         Ok(())
     }
 
+    fn select_all(&self, ui: &Ui) -> engine::store::Result<()> {
+        let ids: Vec<_> = if self.label.starts_with("~search:") {
+            self.matches.iter().map(|row| row.thread.0).collect()
+        } else {
+            let mut ids = Vec::new();
+            for &account in &self.accounts {
+                ids.extend(self.reader.folder_threads(account, &self.label)?.into_iter().map(|key| key.0));
+            }
+            ids
+        };
+        emit_view(ui, self.view, json!({"type":"selection","threads":ids}));
+        Ok(())
+    }
+
     fn handle(&mut self, ui: &Ui, command: Command) -> engine::store::Result<()> {
         match command {
-            Command::Folder(label, view) => {
+            Command::Folder(label, account, view) => {
+                self.scope = (account != 0).then_some(AccountKey(account));
                 self.view = view;
                 self.label = label;
                 self.server_ids.clear();
@@ -416,7 +451,7 @@ impl Cache {
                 self.view = view;
                 self.label = format!("~search:{query}");
                 self.server_ids.clear();
-                if server {
+                if server && self.accounts.contains(&ACCOUNT) {
                     let _ = self.network.send(Network::Search(query, view));
                 }
             }
@@ -435,69 +470,18 @@ impl Cache {
                 let _ = self.network.send(Network::Refresh);
                 return Ok(());
             }
-            Command::SelectAll => {
-                let ids: Vec<_> = if self.label.starts_with("~search:") {
-                    self.matches.iter().map(|row| row.thread.0).collect()
-                } else {
-                    self.reader.folder_threads(ACCOUNT, &self.label)?.into_iter().map(|key| key.0).collect()
-                };
-                emit_view(ui, self.view, json!({"type":"selection","threads":ids}));
-                return Ok(());
-            }
+            Command::Rename(account, name) => self.store.rename_account(account, &name)?,
+            Command::SelectAll => return self.select_all(ui),
             Command::SelectionLabels(threads) => return self.selection_labels(ui, &threads),
-            Command::Page(offset) => {
-                let mut rows = Vec::new();
-                let page = if self.label.starts_with("~search:") {
-                    self.matches.iter().skip(offset as usize).take(64).cloned().collect()
-                } else {
-                    self.reader.page_at(ACCOUNT, &self.label, offset, 64)?
-                };
-                for row in page {
-                    let ids = self.reader.thread_labels(ACCOUNT, row.thread)?;
-                    let labels: Vec<_> =
-                        self.names.iter().filter(|(key, _)| ids.contains(key)).map(|(_, name)| name).collect();
-                    rows.push(json!({"thread":row.thread.0, "subject":row.subject, "time":row.time,
-                        "participants":row.participants,"snippet":row.snippet,"count":row.msg_count,
-                        "unread":row.unread,"starred":ids.contains("STARRED"),"labels":labels,
-                        "inbox":ids.contains(INBOX),"labelIds":ids,"woken":row.woken}));
-                }
-                emit_view(ui, self.view, json!({"type":"page","label":self.label,"offset":offset,"rows":rows}));
-                return Ok(());
-            }
-            Command::Open(thread) => {
-                let headers = self.reader.conversation(ACCOUNT, thread)?;
-                let account = self.reader.setting("email")?.unwrap_or_default();
-                let messages: Vec<_> = headers
-                    .iter()
-                    .map(|m| {
-                        let (from, email) =
-                            m.from.trim().strip_suffix('>').and_then(|s| s.rsplit_once('<')).map_or_else(
-                                || (m.from.as_str(), if m.from.contains('@') { m.from.as_str() } else { "" }),
-                                |(name, email)| (name.trim().trim_matches('"'), email.trim()),
-                            );
-                        json!({"id":m.gm_id,"from":if from.is_empty() {email} else {from},"email":email,
-                            "isMe":!email.is_empty() && email.eq_ignore_ascii_case(&account),"to":m.to,"cc":m.cc,
-                            "mailingList":m.mailing_list,"starred":m.labels.contains("STARRED"),
-                            "failedSenderDomain":m.failed_sender_domain,
-                            "time":m.internal_ts,"snippet":m.snippet})
-                    })
-                    .collect();
-                emit(
-                    ui,
-                    json!({"type":"thread","thread":thread.0,"messages":messages,
-                    "gone":headers.is_empty(),"spam":headers.iter().any(|m| m.labels.contains("SPAM")),
-                    "mailingList":headers.iter().any(|m| m.mailing_list),
-                    "subject":headers.last().map(|m| &m.subject)}),
-                );
-                return Ok(());
-            }
+            Command::Page(offset) => return self.page(ui, offset),
+            Command::Open(thread) => return self.open(ui, thread),
             Command::Read(id, generation) => {
-                if let Some(body) = self.reader.body(ACCOUNT, &id)? {
-                    deliver(ui, &self.reader, id, generation, Some(body));
-                } else if self.reader.has_message(ACCOUNT, &id)? {
+                if let Some(body) = self.reader.body(self.opened, &id)? {
+                    deliver(ui, &self.reader, self.opened, id, generation, Some(body));
+                } else if self.opened == ACCOUNT && self.reader.has_message(ACCOUNT, &id)? {
                     let _ = self.network.send(Network::Fetch(id, generation));
                 } else {
-                    deliver(ui, &self.reader, id, generation, None);
+                    deliver(ui, &self.reader, self.opened, id, generation, None);
                 }
                 return Ok(());
             }
@@ -507,11 +491,71 @@ impl Cache {
         self.folders(ui)
     }
 
+    fn page(&self, ui: &Ui, offset: u32) -> engine::store::Result<()> {
+        let mut rows = Vec::new();
+        let page = if self.label.starts_with("~search:") {
+            self.matches.iter().skip(offset as usize).take(64).cloned().collect()
+        } else {
+            self.reader.page_at(&self.accounts, &self.label, offset, 64)?
+        };
+        for row in page {
+            let owner = self.reader.thread_account(row.thread)?;
+            let ids = self.reader.thread_labels(owner, row.thread)?;
+            let labels: Vec<_> = self
+                .names
+                .get(&owner)
+                .into_iter()
+                .flatten()
+                .filter(|(key, _)| ids.contains(key))
+                .map(|(_, name)| name)
+                .collect();
+            rows.push(json!({"account":owner.0,"thread":row.thread.0, "subject":row.subject, "time":row.time,
+                        "participants":row.participants,"snippet":row.snippet,"count":row.msg_count,
+                        "unread":row.unread,"starred":ids.contains("STARRED"),"labels":labels,
+                        "inbox":ids.contains(INBOX),"labelIds":ids,"woken":row.woken}));
+        }
+        emit_view(ui, self.view, json!({"type":"page","label":self.label,"offset":offset,"rows":rows}));
+        Ok(())
+    }
+
+    fn open(&mut self, ui: &Ui, thread: ThreadKey) -> engine::store::Result<()> {
+        self.opened = self.reader.thread_account(thread)?;
+        let headers = self.reader.conversation(self.opened, thread)?;
+        let account = self.account_setting(self.opened, "email")?.unwrap_or_default();
+        let messages: Vec<_> = headers
+            .iter()
+            .map(|m| {
+                let (from, email) = m.from.trim().strip_suffix('>').and_then(|s| s.rsplit_once('<')).map_or_else(
+                    || (m.from.as_str(), if m.from.contains('@') { m.from.as_str() } else { "" }),
+                    |(name, email)| (name.trim().trim_matches('"'), email.trim()),
+                );
+                json!({"id":m.gm_id,"from":if from.is_empty() {email} else {from},"email":email,
+                            "isMe":!email.is_empty() && email.eq_ignore_ascii_case(&account),"to":m.to,"cc":m.cc,
+                            "mailingList":m.mailing_list,"starred":m.labels.contains("STARRED"),
+                            "failedSenderDomain":m.failed_sender_domain,
+                            "time":m.internal_ts,"snippet":m.snippet})
+            })
+            .collect();
+        emit(
+            ui,
+            json!({"type":"thread","thread":thread.0,"messages":messages,
+                    "gone":headers.is_empty(),"spam":headers.iter().any(|m| m.labels.contains("SPAM")),
+                    "mailingList":headers.iter().any(|m| m.mailing_list),
+                    "subject":headers.last().map(|m| &m.subject)}),
+        );
+        Ok(())
+    }
+
     fn change(&mut self, ui: &Ui, request: &str) {
         let Ok(change) = serde_json::from_str::<Change>(request) else {
             emit(ui, json!({"type":"error","text":"Invalid mailbox change."}));
             return;
         };
+        // A mixed selection must not partially dispatch through the only connected Gmail session.
+        if change.threads.iter().any(|&key| self.reader.thread_account(ThreadKey(key)).ok() != Some(ACCOUNT)) {
+            emit(ui, json!({"type":"error","text":"Select conversations from the connected account to make changes."}));
+            return;
+        }
         let mut batch = Batch { id: self.undo.id + 1, ops: Vec::new() };
         let mut seen = std::collections::BTreeSet::new();
         let mut threads = Vec::new();
@@ -571,15 +615,22 @@ impl Cache {
         }
     }
 
+    fn account_setting(&self, account: AccountKey, key: &str) -> engine::store::Result<Option<String>> {
+        if account == ACCOUNT { self.reader.setting(key) } else { self.reader.setting(&format!("{}:{key}", account.0)) }
+    }
+
     fn folders(&mut self, ui: &Ui) -> engine::store::Result<()> {
         for event in self.events.try_iter() {
-            if let StoreEvent::ViewEmptied { account: Some(ACCOUNT), view, .. } = event {
-                emit(ui, json!({"type":"emptied","label":view.label_id()}));
+            if let StoreEvent::ViewEmptied { account, view, .. } = event
+                && account == self.scope
+            {
+                emit_view(ui, self.view, json!({"type":"emptied","label":view.label_id()}));
             }
         }
-        let counts = self.reader.label_counts(ACCOUNT)?;
-        let account = self.reader.setting("email")?.unwrap_or_else(|| "Gmail".to_owned());
-        self.names = self.reader.setting("labels")?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        self.accounts.clear();
+        self.names.clear();
+        let mut directory = Vec::new();
+        let mut total = 0;
         let system = [
             ("INBOX", "Inbox"),
             ("~primary", "Primary"),
@@ -594,25 +645,45 @@ impl Cache {
             ("~all", "All Mail"),
             ("SPAM", "Spam"),
             ("TRASH", "Trash"),
+            ("IMPORTANT", "Important"),
         ];
-        let labels: Vec<_> = system
-            .into_iter()
-            .chain(self.names.iter().map(|(id, name)| (id.as_str(), name.as_str())))
-            .map(|(id, name)| {
-                let (total, unread) = counts.get(id).copied().unwrap_or_default();
-                json!({"id":id,"name":name,"total":total,"unread":unread})
-            })
-            .collect();
-        emit(ui, json!({"type":"folders","account":account,"labels":labels}));
+        for (account, name) in self.reader.accounts()? {
+            let counts = self.reader.label_counts(account)?;
+            if self.scope.is_none_or(|key| key == account) {
+                self.accounts.push(account);
+                total += counts.get(&self.label).map_or(0, |c| c.0);
+            }
+            let email = self.account_setting(account, "email")?.unwrap_or_else(|| "Gmail".to_owned());
+            let names: Vec<(String, String)> = self
+                .account_setting(account, "labels")?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let labels: Vec<_> = system
+                .into_iter()
+                .chain(names.iter().map(|(id, name)| (id.as_str(), name.as_str())))
+                .map(|(id, name)| {
+                    let (total, unread) = counts.get(id).copied().unwrap_or_default();
+                    json!({"id":id,"name":name,"total":total,"unread":unread})
+                })
+                .collect();
+            self.names.insert(account, names);
+            let aliases: Vec<Value> = self
+                .account_setting(account, "sendAs")?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            directory.push(json!({"key":account.0,"email":email,"displayName":name.as_ref().unwrap_or(&email),
+                "localName":name,"labels":labels,"aliases":aliases}));
+        }
+        emit_view(ui, self.view, json!({"type":"folders","accounts":directory}));
         let count = if let Some(query) = self.label.strip_prefix("~search:") {
-            self.matches = self.reader.search(&[ACCOUNT], query, 500)?.unwrap_or_default();
+            self.matches = self.reader.search(&self.accounts, query, 500)?.unwrap_or_default();
             let server = self.reader.rows_for_messages(ACCOUNT, &self.server_ids)?;
             let mut seen: std::collections::BTreeSet<_> = self.matches.iter().map(|row| row.thread).collect();
             self.matches.extend(server.into_iter().filter(|row| seen.insert(row.thread)));
             self.matches.sort_by_key(|row| std::cmp::Reverse((row.time, row.thread)));
             json!(self.matches.len())
         } else {
-            json!(counts.get(&self.label).map_or(0, |c| c.0))
+            json!(total)
         };
         emit_view(ui, self.view, json!({"type":"folder","label":self.label,"count":count}));
         Ok(())
@@ -637,7 +708,7 @@ fn network(mut session: Session, ui: &Ui, rx: &mpsc::Receiver<Network>, selectio
                     .ok()
                     .and_then(|row| session.store.store_bodies(ACCOUNT, vec![row], now_ms()).ok())
                     .and_then(|()| session.reader.body(ACCOUNT, &id).ok().flatten());
-                deliver(ui, &session.reader, id, generation, body);
+                deliver(ui, &session.reader, ACCOUNT, id, generation, body);
                 false
             }
             Ok(Network::Search(query, generation)) => {
@@ -724,6 +795,18 @@ impl Session {
             .filter_map(|l| Some((l["id"].as_str()?, l["name"].as_str()?)))
             .collect();
         names.sort_by_key(|(_, name)| *name);
+        // An unavailable settings endpoint must not prevent mail and label refresh.
+        if let Ok(response) = self.gmail.fetch(&Request::SendAsList)
+            && let Ok(data) = serde_json::from_str::<Value>(&response)
+            && let Some(addresses) = data["sendAs"].as_array()
+        {
+            let aliases: Vec<_> = addresses
+                .iter()
+                .filter(|a| a["isPrimary"] == true || a["verificationStatus"] == "accepted")
+                .filter_map(|a| Some(json!({"email":a["sendAsEmail"].as_str()?,"name":a["displayName"]})))
+                .collect();
+            self.store.set_setting("sendAs", &json!(aliases).to_string()).map_err(err)?;
+        }
         self.store.set_setting("labels", &json!(names).to_string()).map_err(err)
     }
 }

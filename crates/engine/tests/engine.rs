@@ -265,9 +265,10 @@ impl MockGmail {
                 }
                 if found { Ok(json!({ "id": id }).to_string()) } else { Err(ApiError::NotFound) }
             }
-            Request::MessageFull { .. } | Request::AttachmentGet { .. } | Request::Watch { .. } => {
-                Err(ApiError::Permanent(400))
-            }
+            Request::SendAsList
+            | Request::MessageFull { .. }
+            | Request::AttachmentGet { .. }
+            | Request::Watch { .. } => Err(ApiError::Permanent(400)),
         }
     }
 }
@@ -611,9 +612,17 @@ fn unified_pages_merge_accounts_in_order_and_continue_from_the_cursor_without_ga
     assert_eq!(all, ["1-5000", "2-4000", "2-3000", "1-3000", "2-2000", "1-1000"]);
     assert_eq!(db.reader.folder_threads(A, INBOX).unwrap(), [first[0].thread, first[3].thread, rest[1].thread]);
     assert_eq!(db.reader.folder_threads(A, "SENT").unwrap(), []);
-    let middle = db.reader.page_at(A, INBOX, 1, 1).unwrap();
+    db.store().rename_account(b, "  Work ").unwrap();
+    db.store().add_account(b).unwrap();
+    assert_eq!(db.reader.accounts().unwrap(), [(A, None), (b, Some("Work".to_owned()))]);
+    db.store().rename_account(b, "  ").unwrap();
+    assert_eq!(db.reader.accounts().unwrap(), [(A, None), (b, None)]);
+    let tied = db.reader.page_at(&[A, b], INBOX, 2, 2).unwrap();
+    assert_eq!(db.reader.thread_account(tied[0].thread).unwrap(), b);
+    assert_eq!(db.reader.thread_account(tied[1].thread).unwrap(), A);
+    let middle = db.reader.page_at(&[A], INBOX, 1, 1).unwrap();
     assert_eq!(middle[0].subject, "1-3000");
-    assert_eq!(db.reader.page_at(A, INBOX, 4, 1).unwrap().len(), 0);
+    assert_eq!(db.reader.page_at(&[A], INBOX, 4, 1).unwrap().len(), 0);
     assert_eq!(db.reader.conversation(b, middle[0].thread).unwrap().len(), 0);
     assert!(db.reader.page_plan().unwrap().contains("USING PRIMARY KEY"), "{}", db.reader.page_plan().unwrap());
 }
