@@ -1,5 +1,6 @@
 #include "shell.h"
 #include "layang/src/gmail/desktop.cxxqt.h"
+#include "layang/src/gmail/settings.cxxqt.h"
 
 #include <kaboutdata.h>
 #include <kstandardshortcut.h>
@@ -164,6 +165,7 @@ int runLayang() {
     app.setWindowIcon(QIcon::fromTheme("io.github.maman.Layang", QIcon(":/qml/Layang16.svg")));
 
     Mailbox mailbox;
+    GmailSettings gmailSettings;
     MailOnly filter;
     BodyHandler handler(mailbox);
     QQuickWebEngineProfile profile;
@@ -175,6 +177,7 @@ int runLayang() {
     engine.rootContext()->setContextProperty("findShortcut", KStandardShortcut::find().value(0).toString(QKeySequence::NativeText));
     engine.rootContext()->setContextProperty("layangLicenses", licenses);
     engine.rootContext()->setContextProperty("mailbox", &mailbox);
+    engine.rootContext()->setContextProperty("gmailSettings", &gmailSettings);
     engine.rootContext()->setContextProperty("mailProfile", &profile);
     engine.load(QUrl("qrc:/qml/Main.qml"));
     if (engine.rootObjects().isEmpty()) return 1;

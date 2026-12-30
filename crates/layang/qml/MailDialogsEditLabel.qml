@@ -48,6 +48,22 @@ FormCard.FormCardDialog {
         parentNames = names
     }
 
+    // Gmail only stores palette colours; a tint from elsewhere selects the closest swatch.
+    function nearestPaletteColor(value) {
+        const target = Qt.color(value)
+        let best = paletteColors[0]
+        let distance = Infinity
+        for (const swatch of paletteColors) {
+            const c = Qt.color(swatch)
+            const d = (c.r - target.r) ** 2 + (c.g - target.g) ** 2 + (c.b - target.b) ** 2
+            if (d < distance) {
+                distance = d
+                best = swatch
+            }
+        }
+        return best
+    }
+
     function openWith(data) {
         data = data || {}
         createMode = data.create === true
@@ -70,7 +86,7 @@ FormCard.FormCardDialog {
                 pid = String(found.id)
         }
         parentId = pid
-        color = String(data.tint || data.color || "#ffad47").toLowerCase()
+        color = nearestPaletteColor(String(data.tint || data.color || "#ffad47"))
         showInSidebar = data.showInSidebar !== undefined ? !!data.showInSidebar : true
         showInList = data.showInList !== undefined ? !!data.showInList : true
         buildParentOptions(fullName)
@@ -92,7 +108,7 @@ FormCard.FormCardDialog {
     }
 
     function isSelectedColor(value) {
-        return String(value).toLowerCase() === color
+        return Qt.colorEqual(value, color)
     }
 
     function save() {

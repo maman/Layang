@@ -13,7 +13,7 @@ Kirigami.Dialog {
     property int previewCount: -1
     property bool busy: false
     property string errorText: ""
-    property string acceptText: qsTr("Create Filter")
+    property string acceptText: filterId ? qsTr("Save") : qsTr("Create Filter")
 
     property string fromText: ""
     property string toText: ""
@@ -30,6 +30,12 @@ Kirigami.Dialog {
     property bool neverSpam: false
     property bool categorizeAs: false
     property string category: qsTr("Updates")
+    // Accepted forwarding addresses, [{email, name}]; Gmail can't add one through the API.
+    property var forwardAddresses: []
+    property bool forward: false
+    property string forwardTo: ""
+    property string accountEmail: ""
+    property string filterId: ""
     property bool alsoApplyExisting: true
     property var _snapshot: null
 
@@ -59,6 +65,45 @@ Kirigami.Dialog {
         qsTr("Promotions"),
         qsTr("Social")
     ]
+
+    // `owner` is an account from Main's directory: {key, email, labels}.
+    function openFor(owner, data) {
+        labels = owner ? owner.labels.filter(f => !f.icon && !f.category).map(f => ({id: f.id, name: f.name})) : []
+        accountEmail = owner ? owner.email : ""
+        forwardAddresses = owner ? JSON.parse(gmailSettings.forwarding(owner.key)) : []
+        openWith(Object.assign({}, data, {account: owner ? owner.key : ""}))
+    }
+
+    function openWith(data) {
+        data = data || {}
+        const c = data.criteria || {}
+        const a = data.action || {}
+        filterId = data.id || ""
+        account = data.account !== undefined ? String(data.account) : account
+        fromText = data.from || c.from || ""
+        toText = c.to || ""
+        subjectText = c.subject || ""
+        hasWords = c.query || ""
+        doesNotHave = c.negatedQuery || ""
+        hasAttachment = !!c.hasAttachment
+        const add = a.addLabelIds || []
+        const remove = a.removeLabelIds || []
+        skipInbox = remove.includes("INBOX")
+        markAsRead = remove.includes("UNREAD")
+        star = add.includes("STARRED")
+        neverSpam = remove.includes("SPAM")
+        const label = labels.find(l => add.includes(l.id))
+        applyLabel = !!label
+        applyLabelName = label ? label.name : ""
+        const categories = {CATEGORY_UPDATES: qsTr("Updates"), CATEGORY_FORUMS: qsTr("Forums"),
+            CATEGORY_PROMOTIONS: qsTr("Promotions"), CATEGORY_SOCIAL: qsTr("Social")}
+        const categoryId = add.find(id => categories[id] !== undefined)
+        categorizeAs = !!categoryId
+        category = categoryId ? categories[categoryId] : qsTr("Updates")
+        forward = !!a.forward
+        forwardTo = a.forward || ""
+        open()
+    }
 
     readonly property string previewTitle: {
         if (previewCount < 0)
@@ -100,6 +145,8 @@ Kirigami.Dialog {
             neverSpam: root.neverSpam,
             categorizeAs: root.categorizeAs,
             category: root.categorizeAs ? root.category : "",
+            forward: root.forward && root.forwardTo ? root.forwardTo : "",
+            id: root.filterId,
             alsoApplyExisting: root.alsoApplyExisting
         }
     }
@@ -124,6 +171,7 @@ Kirigami.Dialog {
         neverSpamRow.checked = root.neverSpam
         categorizeRow.checked = root.categorizeAs
         categorizeRow.comboIndex = Math.max(0, root.categoryNames.indexOf(root.category))
+        forwardRow.checked = root.forward
         alsoApplyBox.checked = root.alsoApplyExisting
         Qt.callLater(() => {
             fromRow.cursorPosition = 0
@@ -134,11 +182,36 @@ Kirigami.Dialog {
         })
     }
 
+    // The criteria as a Gmail search, which the local cache answers for the preview.
+    function gmailQuery() {
+        const quote = text => '"' + text.trim().replace(/"/g, "") + '"'
+        const parts = []
+        if (fromText.trim()) parts.push("from:" + quote(fromText))
+        if (toText.trim()) parts.push("to:" + quote(toText))
+        if (subjectText.trim()) parts.push("subject:" + quote(subjectText))
+        if (hasWords.trim()) parts.push(quote(hasWords))
+        if (doesNotHave.trim()) parts.push("-" + quote(doesNotHave))
+        if (hasAttachment) parts.push("has:attachment")
+        return parts.join(" ")
+    }
+
+    function escapeHtml(text) {
+        return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    }
+
+    function previewTime(ms) {
+        const date = new Date(ms)
+        const now = new Date()
+        if (date.toDateString() === now.toDateString())
+            return qsTr("Today")
+        return Qt.formatDate(date, now - date < 604800000 ? "ddd" : "d MMM")
+    }
+
     function criteriaChanged() {
         previewTimer.restart()
     }
 
-    title: qsTr("New Filter")
+    title: filterId ? qsTr("Edit Filter") : qsTr("New Filter")
     preferredWidth: 720
     showCloseButton: false
     closePolicy: QQC2.Popup.CloseOnEscape
@@ -163,6 +236,8 @@ Kirigami.Dialog {
             neverSpam: neverSpam,
             categorizeAs: categorizeAs,
             category: category,
+            forward: forward,
+            forwardTo: forwardTo,
             alsoApplyExisting: alsoApplyExisting
         }
         loadFields()
@@ -186,6 +261,8 @@ Kirigami.Dialog {
             neverSpam = _snapshot.neverSpam
             categorizeAs = _snapshot.categorizeAs
             category = _snapshot.category
+            forward = _snapshot.forward
+            forwardTo = _snapshot.forwardTo
             alsoApplyExisting = _snapshot.alsoApplyExisting
         }
     }
@@ -282,16 +359,8 @@ Kirigami.Dialog {
                         width: parent.width
                         spacing: 0
 
-                        QQC2.Label {
-                            Layout.fillWidth: true
+                        SectionTitle {
                             text: qsTr("Matches")
-                            font.bold: true
-                            font.pixelSize: 13
-                            color: Kirigami.Theme.disabledTextColor
-                            leftPadding: 18
-                            rightPadding: 18
-                            topPadding: 12
-                            bottomPadding: 6
                         }
 
                         FieldRow {
@@ -351,6 +420,7 @@ Kirigami.Dialog {
 
                         ActionRow {
                             id: hasAttachmentRow
+                            implicitHeight: root.compact ? 32 : 35
                             text: qsTr("Has attachment")
                             onChanged: {
                                 root.hasAttachment = checked
@@ -386,16 +456,8 @@ Kirigami.Dialog {
                         width: parent.width
                         spacing: 0
 
-                        QQC2.Label {
-                            Layout.fillWidth: true
+                        SectionTitle {
                             text: qsTr("Do This")
-                            font.bold: true
-                            font.pixelSize: 13
-                            color: Kirigami.Theme.disabledTextColor
-                            leftPadding: 18
-                            rightPadding: 18
-                            topPadding: 12
-                            bottomPadding: 6
                         }
 
                         ActionRow {
@@ -453,6 +515,10 @@ Kirigami.Dialog {
                                 root.category = comboText
                             }
                         }
+
+                        ForwardRow {
+                            id: forwardRow
+                        }
                     }
                 }
             }
@@ -463,16 +529,10 @@ Kirigami.Dialog {
                 color: root.borderColor
             }
 
-            QQC2.Label {
-                Layout.fillWidth: true
+            SectionTitle {
                 text: root.previewTitle
-                font.bold: true
-                font.pixelSize: 13
-                color: Kirigami.Theme.disabledTextColor
-                leftPadding: 18
-                rightPadding: 18
-                topPadding: 12
-                bottomPadding: 6
+                separator: false
+                implicitHeight: 36
             }
 
             Repeater {
@@ -483,7 +543,7 @@ Kirigami.Dialog {
                     required property var modelData
                     required property int index
                     Layout.fillWidth: true
-                    implicitHeight: 38
+                    implicitHeight: 39
                     color: "transparent"
 
                     Rectangle {
@@ -507,14 +567,15 @@ Kirigami.Dialog {
                         QQC2.Label {
                             Layout.fillWidth: true
                             textFormat: Text.StyledText
-                            text: "<b>" + (previewRow.modelData?.from ?? "") + "</b> · " + (previewRow.modelData?.subject ?? "")
+                            text: "<b>" + root.escapeHtml(previewRow.modelData?.from ?? "") + "</b> <font color=\"" + Kirigami.Theme.disabledTextColor
+                                + "\">· " + root.escapeHtml(previewRow.modelData?.subject ?? "") + "</font>"
                             elide: Text.ElideRight
                             maximumLineCount: 1
                         }
 
                         QQC2.Label {
                             textFormat: Text.PlainText
-                            text: previewRow.modelData?.time ?? ""
+                            text: root.previewTime(previewRow.modelData?.time ?? 0)
                             color: Kirigami.Theme.disabledTextColor
                             font.pixelSize: 12
                         }
@@ -525,7 +586,7 @@ Kirigami.Dialog {
             Rectangle {
                 visible: root.previewCount > 0
                 Layout.fillWidth: true
-                implicitHeight: alsoApplyBox.implicitHeight + 12
+                implicitHeight: 36
                 color: Kirigami.Theme.alternateBackgroundColor
                 border.width: 0
 
@@ -536,10 +597,10 @@ Kirigami.Dialog {
                     color: root.borderColor
                 }
 
-                QQC2.CheckBox {
+                Check {
                     id: alsoApplyBox
-                    x: 14
-                    y: 6
+                    x: 18
+                    anchors.verticalCenter: parent.verticalCenter
                     text: root.alsoApplyText
                     onToggled: root.alsoApplyExisting = checked
                 }
@@ -579,18 +640,20 @@ Kirigami.Dialog {
                 text: qsTr("Saved to Gmail, so it works on every device")
                 color: Kirigami.Theme.disabledTextColor
                 font.pixelSize: 12
+                wrapMode: Text.Wrap
+                maximumLineCount: 2
                 elide: Text.ElideRight
             }
 
-            QQC2.Button {
+            MailDialogsButton {
                 text: root.acceptText
-                highlighted: true
+                primary: true
                 Accessible.defaultButton: true
                 enabled: root.hasCriteria && !root.busy
                 onClicked: root.action("createFilter", root.filterData())
             }
 
-            QQC2.Button {
+            MailDialogsButton {
                 text: qsTr("Cancel")
                 onClicked: root.reject()
             }
@@ -601,8 +664,75 @@ Kirigami.Dialog {
         id: previewTimer
         interval: 250
         onTriggered: {
-            if (root.opened)
-                root.action("previewFilter", root.criteriaData())
+            if (!root.opened)
+                return
+            const result = root.hasCriteria ? JSON.parse(gmailSettings.preview(Number(root.account), root.gmailQuery()))
+                : {count: -1, rows: []}
+            root.preview = result.rows
+            root.previewCount = result.count
+        }
+    }
+
+    // The current or hovered menu row, as in the mockup's dropdowns.
+    component MenuHighlight: Item {
+        property bool active: false
+        implicitHeight: 32
+        Rectangle {
+            visible: parent.active
+            anchors.fill: parent
+            anchors.leftMargin: 4
+            anchors.rightMargin: 4
+            radius: 4
+            color: Qt.alpha(Kirigami.Theme.highlightColor, 0.2)
+            border.width: 1
+            border.color: Kirigami.Theme.highlightColor
+        }
+    }
+
+    component SectionTitle: Rectangle {
+        id: sectionTitle
+        property alias text: titleLabel.text
+        property bool separator: true
+
+        Layout.fillWidth: true
+        implicitHeight: 35
+        color: "transparent"
+
+        QQC2.Label {
+            id: titleLabel
+            x: 18
+            width: parent.width - 36
+            anchors.verticalCenter: parent.verticalCenter
+            font.bold: true
+            font.pixelSize: 13
+            color: Kirigami.Theme.disabledTextColor
+            elide: Text.ElideRight
+        }
+
+        Rectangle {
+            visible: sectionTitle.separator
+            anchors.bottom: parent.bottom
+            width: parent.width
+            height: 1
+            color: root.borderColor
+        }
+    }
+
+    component Check: QQC2.CheckBox {
+        id: check
+        padding: 0
+        spacing: 10
+        indicator: MailDialogsCheckIndicator {
+            x: check.leftPadding
+            y: Math.round((check.height - height) / 2)
+            checkState: check.checkState
+        }
+        contentItem: QQC2.Label {
+            leftPadding: check.indicator.width + check.spacing
+            text: check.text
+            textFormat: Text.PlainText
+            verticalAlignment: Text.AlignVCenter
+            elide: Text.ElideRight
         }
     }
 
@@ -617,7 +747,7 @@ Kirigami.Dialog {
         signal edited()
 
         Layout.fillWidth: true
-        implicitHeight: fieldGrid.implicitHeight + 12
+        implicitHeight: compact ? fieldGrid.implicitHeight + 12 : 43
         color: "transparent"
 
         Rectangle {
@@ -630,7 +760,7 @@ Kirigami.Dialog {
         GridLayout {
             id: fieldGrid
             x: 18
-            y: 6
+            y: fieldRow.compact ? 6 : Math.round((fieldRow.height - 1 - height) / 2)
             width: parent.width - 36
             columns: fieldRow.compact ? 1 : 2
             columnSpacing: 12
@@ -668,7 +798,7 @@ Kirigami.Dialog {
         signal comboActivated()
 
         Layout.fillWidth: true
-        implicitHeight: actionLayout.implicitHeight + 12
+        implicitHeight: showCombo ? 41 : 32
         color: "transparent"
 
         Rectangle {
@@ -681,11 +811,11 @@ Kirigami.Dialog {
         RowLayout {
             id: actionLayout
             x: 18
-            y: 6
+            y: Math.round((actionRow.height - 1 - height) / 2)
             width: parent.width - 36
             spacing: 12
 
-            QQC2.CheckBox {
+            Check {
                 id: box
                 Layout.fillWidth: true
                 text: actionRow.text
@@ -704,4 +834,152 @@ Kirigami.Dialog {
         }
     }
 
+
+    // Forward to (screens 64 and 65): only addresses Gmail has accepted, then a
+    // link to Gmail's Forwarding settings, because the API can't add one.
+    component ForwardRow: Rectangle {
+        id: forwardRow
+
+        property alias checked: forwardBox.checked
+
+        Layout.fillWidth: true
+        implicitHeight: 41
+        color: "transparent"
+
+        RowLayout {
+            id: forwardLayout
+            x: 18
+            y: Math.round((forwardRow.height - height) / 2)
+            width: parent.width - 36
+            spacing: 12
+
+            Check {
+                id: forwardBox
+                Layout.fillWidth: true
+                text: qsTr("Forward to")
+                onToggled: root.forward = checked
+            }
+
+            QQC2.Button {
+                id: forwardCombo
+                Accessible.name: qsTr("Forwarding address")
+                Accessible.role: Accessible.ComboBox
+                enabled: forwardBox.checked
+                Layout.maximumWidth: 220
+                leftPadding: 9
+                rightPadding: 6
+                down: forwardMenu.opened || pressed
+                onClicked: forwardMenu.opened ? forwardMenu.close() : forwardMenu.open()
+                contentItem: RowLayout {
+                    spacing: 6
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        text: root.forwardTo || qsTr("Choose an address")
+                        textFormat: Text.PlainText
+                        elide: Text.ElideRight
+                        maximumLineCount: 1
+                    }
+                    Kirigami.Icon {
+                        source: "go-down"
+                        implicitWidth: 16
+                        implicitHeight: 16
+                    }
+                }
+
+                QQC2.Menu {
+                    id: forwardMenu
+                    width: Math.min(330, root.width - 24)
+                    x: forwardCombo.width - width
+                    y: forwardCombo.height + 2
+                    topPadding: 4
+                    bottomPadding: 4
+                    background: Kirigami.ShadowedRectangle {
+                        Kirigami.Theme.colorSet: Kirigami.Theme.View
+                        Kirigami.Theme.inherit: false
+                        implicitWidth: 200
+                        color: Kirigami.Theme.backgroundColor
+                        radius: 5
+                        border.width: 1
+                        border.color: root.frameColor
+                        shadow.size: 14
+                        shadow.yOffset: 3
+                        shadow.color: Qt.rgba(0, 0, 0, 0.22)
+                    }
+
+                    QQC2.Label {
+                        visible: root.forwardAddresses.length === 0
+                        width: forwardMenu.availableWidth
+                        height: visible ? implicitHeight : 0
+                        leftPadding: 12
+                        rightPadding: 28
+                        topPadding: 10
+                        bottomPadding: 10
+                        text: qsTr("This account has no verified forwarding addresses yet. Add one in Gmail, then come back.")
+                        wrapMode: Text.Wrap
+                        lineHeight: 1.17
+                        color: Kirigami.Theme.disabledTextColor
+                        font.pixelSize: 12
+                    }
+
+                    Repeater {
+                        model: root.forwardAddresses
+                        delegate: QQC2.MenuItem {
+                            id: address
+                            required property var modelData
+                            text: modelData.name ? modelData.name + " <" + modelData.email + ">" : modelData.email
+                            leftPadding: 12
+                            rightPadding: 12
+                            contentItem: RowLayout {
+                                spacing: 8
+                                QQC2.Label {
+                                    Layout.fillWidth: true
+                                    text: address.text
+                                    textFormat: Text.PlainText
+                                    elide: Text.ElideMiddle
+                                    color: Kirigami.Theme.textColor
+                                }
+                                Kirigami.Icon {
+                                    visible: address.modelData.email === root.forwardTo
+                                    source: "checkmark-symbolic"
+                                    implicitWidth: 16
+                                    implicitHeight: 16
+                                }
+                            }
+                            onTriggered: root.forwardTo = modelData.email
+                            background: MenuHighlight {
+                                active: address.highlighted || address.modelData.email === root.forwardTo
+                            }
+                        }
+                    }
+
+                    QQC2.MenuSeparator {}
+
+                    QQC2.MenuItem {
+                        id: addForward
+                        text: qsTr("Add a forwarding address in Gmail…")
+                        leftPadding: 12
+                        rightPadding: 12
+                        background: MenuHighlight { active: addForward.highlighted }
+                        contentItem: RowLayout {
+                            spacing: 10
+                            Kirigami.Icon {
+                                source: "link"
+                                implicitWidth: 16
+                                implicitHeight: 16
+                            }
+                            QQC2.Label {
+                                Layout.fillWidth: true
+                                text: addForward.text
+                                textFormat: Text.PlainText
+                                elide: Text.ElideRight
+                                color: Kirigami.Theme.textColor
+                            }
+                        }
+                        onTriggered: Qt.openUrlExternally("https://mail.google.com/mail/?authuser="
+                            + encodeURIComponent(root.accountEmail) + "#settings/fwdandpop")
+                    }
+                }
+            }
+        }
+    }
 }

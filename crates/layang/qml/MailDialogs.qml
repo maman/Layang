@@ -14,13 +14,18 @@ import QtQuick
 //   "edit-label"   {id, name, tint, ...} or {create: true, name, ...}
 //                  -> {create, id, name, parentId, parentName, color, showInSidebar, showInList}
 //   "delete-label" {id, name, count?, ...} -> echoed data + {id, name}
-//   "unsubscribe"  {sender, email, count?, archive?, ...} -> echoed data + {archive}
+//   "unsubscribe"  {sender, email, account?, address?, thread?, count?, archive?, ...}
+//                  -> echoed data + {archive}; without count, it counts the Inbox
+//                  conversations from `address` other than `thread`
+//   "filter"       {account, from?} or a Gmail filter resource {account, id, criteria, action}
+//                  -> the editor's filterData()
 // Create Label… in Apply Labels and Create Label “query” in Move open
 // "edit-label" with {create: true, name}.
 Item {
     id: root
 
     property var folders: []
+    property var accounts: []
     property string promptAction: ""
 
     signal action(string name, var data)
@@ -46,6 +51,9 @@ Item {
         case "unsubscribe":
             openUnsubscribe(data)
             break
+        case "filter":
+            filterDialog.openFor(accounts.find(a => a.key === data.account) ?? accounts[0], data)
+            break
         default:
             console.warn("MailDialogs: unknown dialog", name)
             break
@@ -55,7 +63,7 @@ Item {
     function openDeleteLabel(data) {
         const id = data.id !== undefined ? String(data.id) : ""
         const name = String(data.name || data.labelName || "")
-        const count = data.count !== undefined ? Number(data.count) : 0
+        const count = Number(data.count ?? data.total ?? 0)
         let kept = qsTr("The conversations that have it are kept.")
         if (count === 1)
             kept = qsTr("The 1 conversation that has it is kept.")
@@ -78,7 +86,8 @@ Item {
     function openUnsubscribe(data) {
         const sender = String(data.sender || data.from || "")
         const email = String(data.email || data.accountEmail || "")
-        const count = data.count !== undefined ? Number(data.count) : 0
+        const count = data.count !== undefined ? Number(data.count)
+            : data.address ? gmailSettings.inbox_threads_from(data.account || 1, data.address, data.thread || 0) : 0
         const senderText = sender.length > 0 ? sender : qsTr("this sender")
         const emailText = email.length > 0 ? email : qsTr("your address")
         let archiveText = ""
@@ -137,6 +146,16 @@ Item {
         id: editLabelDialog
         folders: root.folders
         onLabelSaved: data => root.action("edit-label", data)
+    }
+
+    FilterEditorDialog {
+        id: filterDialog
+        onAction: (name, data) => {
+            if (name === "createFilter") {
+                filterDialog.close()
+                root.action("filter", data)
+            }
+        }
     }
 
     MailDialogsPrompt {
