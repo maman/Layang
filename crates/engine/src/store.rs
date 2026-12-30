@@ -11,8 +11,10 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
 pub mod compose;
 mod drafts;
+mod filters;
 mod index;
 pub use drafts::{DraftTransfer, DraftWrite};
+pub use filters::FilterWrite;
 pub use index::{SEARCH_PAGE, SearchPage};
 
 use crate::model::{
@@ -55,6 +57,11 @@ CREATE TABLE IF NOT EXISTS draft_transfer(
   reversing INT NOT NULL DEFAULT 0, UNIQUE(src, src_id));
 CREATE TRIGGER IF NOT EXISTS expire_transfer AFTER DELETE ON pending_op WHEN OLD.thread_key IS NULL BEGIN
   DELETE FROM draft_transfer WHERE op_id = OLD.op_id;
+END;
+CREATE TABLE IF NOT EXISTS filter_op(op_id INTEGER PRIMARY KEY, gm_id TEXT, spec TEXT NOT NULL,
+  present INT NOT NULL, wanted INT NOT NULL, undone INT NOT NULL DEFAULT 0);
+CREATE TRIGGER IF NOT EXISTS expire_filter AFTER DELETE ON pending_op WHEN OLD.thread_key IS NULL BEGIN
+  DELETE FROM filter_op WHERE op_id = OLD.op_id;
 END;
 CREATE TABLE IF NOT EXISTS snooze(thread_key INTEGER PRIMARY KEY, account_key INT, wake_ts INT,
   tombstone INT);
@@ -229,6 +236,22 @@ enum StoreMsg {
     DraftResult {
         op_id: OpId,
         result: drafts::Outcome,
+        now: i64,
+        reply: Reply<()>,
+    },
+    Filter {
+        account: AccountKey,
+        id: Option<String>,
+        spec: String,
+        reply: Reply<OpId>,
+    },
+    TakeFilter {
+        account: AccountKey,
+        reply: Reply<Option<(OpId, FilterWrite)>>,
+    },
+    FilterResult {
+        op_id: OpId,
+        result: filters::Outcome,
         now: i64,
         reply: Reply<()>,
     },
@@ -486,6 +509,13 @@ impl Writer {
             StoreMsg::DraftResult { op_id, result, now, reply } => {
                 drop(reply.send(self.draft_result(op_id, result, now)));
             }
+            StoreMsg::Filter { account, id, spec, reply } => {
+                drop(reply.send(self.filter_op(account, id.as_deref(), &spec)));
+            }
+            StoreMsg::TakeFilter { account, reply } => drop(reply.send(self.take_filter(account))),
+            StoreMsg::FilterResult { op_id, result, now, reply } => {
+                drop(reply.send(self.filter_result(op_id, result, now)));
+            }
             StoreMsg::WakeDue { now, reply } => drop(reply.send(self.wake_due(now))),
             StoreMsg::TakeDue { account, now, reply } => drop(reply.send(self.take_due(account, now))),
             StoreMsg::Complete { op_id, outcome, now, reply } => {
@@ -719,7 +749,13 @@ impl Writer {
         let Some((account, thread, payload, state)) = op else {
             return Err(StoreError::UnknownOp(op_id));
         };
-        let Some(thread) = thread else { return self.undo_transfer(op_id, state) };
+        let Some(thread) = thread else {
+            return if payload.starts_with("filter-") {
+                self.undo_filter(op_id, state)
+            } else {
+                self.undo_transfer(op_id, state)
+            };
+        };
         self.write(|tx, touched| {
             touched.insert(ThreadKey(thread));
             let cause = Cause::Undo { op_id };
@@ -1473,6 +1509,36 @@ impl Reader {
 
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
         Ok(self.conn.query_row("SELECT value FROM setting WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    /// The display name `address` last sent mail with, from its cached From headers.
+    pub fn sender_name(&self, address: &str) -> Result<Option<String>> {
+        let from: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT from_name FROM message WHERE instr(lower(from_name), '<' || lower(?1) || '>') > 0
+                 ORDER BY internal_ts DESC LIMIT 1",
+                [address],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(from.and_then(|f| {
+            let name = f.split_once('<')?.0.trim().trim_matches('"').trim();
+            (!name.is_empty()).then(|| name.to_owned())
+        }))
+    }
+
+    /// Inbox conversations with a message from `address`, other than `except`, for
+    /// Unsubscribe's offer to archive them.
+    pub fn inbox_threads_from(&self, account: AccountKey, address: &str, except: ThreadKey) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(DISTINCT m.thread_key) FROM message m
+             JOIN thread_label l ON l.thread_key = m.thread_key AND l.label_id = 'INBOX'
+             WHERE m.account_key = ?1 AND m.thread_key != ?3
+               AND instr(lower(m.from_name), '<' || lower(?2) || '>') > 0",
+            params![account.0, address, except.0],
+            |r| r.get(0),
+        )?)
     }
 
     /// Thread rows for messages, newest first, such as server search results.

@@ -8,7 +8,7 @@ use engine::model::{
     AccountKey, DueOp, HistoryChange, HistoryId, INBOX, Intent, LabelChange, Labels, MessageMeta, OpId, OpOutcome,
     StoreEvent, SyncBatch, ThreadKey, View,
 };
-use engine::store::{DraftTransfer, DraftWrite, Reader, Store, StoreError};
+use engine::store::{DraftTransfer, DraftWrite, FilterWrite, Reader, Store, StoreError};
 use engine::sync::{ApiError, Filter, Request, SyncError, incremental};
 use serde_json::{Value, json};
 
@@ -285,6 +285,8 @@ struct MockGmail {
     messages: BTreeMap<String, Value>,
     calls: Vec<Request>,
     fail_on_call: Option<usize>,
+    /// Gmail filters by id; created ids count up from f1.
+    filters: BTreeMap<String, Value>,
 }
 
 impl MockGmail {
@@ -365,6 +367,14 @@ impl MockGmail {
                 }
                 if found { Ok(json!({ "id": id }).to_string()) } else { Err(ApiError::NotFound) }
             }
+            Request::FilterCreate { spec } => {
+                let mut filter: Value = serde_json::from_str(spec).unwrap();
+                let id = format!("f{}", self.calls.len());
+                filter["id"] = json!(id);
+                self.filters.insert(id, filter.clone());
+                Ok(filter.to_string())
+            }
+            Request::FilterDelete { id } => self.filters.remove(id).map(|_| String::new()).ok_or(ApiError::NotFound),
             Request::SendAsList
             | Request::SaveDraft { .. }
             | Request::Send { .. }
@@ -420,6 +430,7 @@ fn mailbox(fail_on_call: Option<usize>) -> MockGmail {
         .collect(),
         calls: Vec::new(),
         fail_on_call,
+        filters: BTreeMap::new(),
     }
 }
 
@@ -740,6 +751,7 @@ fn gmail_with(messages: &[(&str, &str, i64, &[&str])], history_id: u64) -> MockG
         messages: messages.iter().map(|(id, t, ts, ls)| gmail_message(id, t, *ts, ls)).collect(),
         calls: Vec::new(),
         fail_on_call: None,
+        filters: BTreeMap::new(),
     }
 }
 
@@ -1183,4 +1195,52 @@ fn an_acknowledged_op_stays_undoable_once_for_the_undo_window() {
     s.complete(star, OpOutcome::Done, 62_001).unwrap();
     assert!(matches!(s.undo(inverse), Err(StoreError::UnknownOp(_))));
     assert!(s.undo(star).unwrap().is_some());
+}
+
+#[test]
+fn deleting_a_filter_then_undo_recreates_an_identical_filter_in_gmail() {
+    let db = Db::new("filter-undo");
+    let s = db.store();
+    let spec = json!({
+        "criteria": { "from": "billing@bank.example", "query": "statement" },
+        "action": { "addLabelIds": ["Label_7"], "removeLabelIds": ["INBOX"], "forward": "me@forward.example" }
+    });
+    let mut gmail = gmail_with(&[], 1);
+    gmail.filters.insert("f0".into(), json!({ "id": "f0", "criteria": spec["criteria"], "action": spec["action"] }));
+    let dispatch = |gmail: &mut MockGmail, now| s.dispatch_filter(A, now, |w: FilterWrite| gmail.handle(&w.request()));
+
+    let op = s.delete_filter(A, "f0", &spec.to_string()).unwrap();
+    assert_eq!(dispatch(&mut gmail, 100).unwrap(), Some(op));
+    assert!(gmail.filters.is_empty());
+    assert_eq!(dispatch(&mut gmail, 200).unwrap(), None, "the delete is done, nothing else queued");
+
+    assert_eq!(s.undo(op).unwrap(), Some(op));
+    assert!(matches!(s.undo(op), Err(StoreError::UnknownOp(_))), "a second undo must not flip it back");
+    assert_eq!(dispatch(&mut gmail, 300).unwrap(), Some(op));
+    let restored: Vec<&Value> = gmail.filters.values().collect();
+    assert_eq!(restored.len(), 1);
+    assert_ne!(restored[0]["id"], "f0", "Gmail gives the recreated filter a new id");
+    assert_eq!((&restored[0]["criteria"], &restored[0]["action"]), (&spec["criteria"], &spec["action"]));
+    assert_eq!(dispatch(&mut gmail, 400).unwrap(), None);
+}
+
+#[test]
+fn undoing_a_filter_delete_before_it_is_sent_sends_nothing_and_a_lost_reply_is_retried() {
+    let db = Db::new("filter-queued");
+    let s = db.store();
+    let spec = json!({ "criteria": { "from": "a@b.example" }, "action": { "addLabelIds": ["STARRED"] } }).to_string();
+    let op = s.delete_filter(A, "f9", &spec).unwrap();
+    assert_eq!(s.undo(op).unwrap(), None);
+    assert_eq!(s.dispatch_filter(A, 1, |_| panic!("nothing to send")).unwrap(), None);
+
+    // A delete whose reply is lost is sent again; a filter already gone counts as deleted.
+    let op = s.delete_filter(A, "f9", &spec).unwrap();
+    assert!(s.dispatch_filter(A, 2, |_| Err(ApiError::Transient)).is_err());
+    let sent = std::cell::Cell::new(false);
+    let result = s.dispatch_filter(A, 3, |w| {
+        assert_eq!(w, FilterWrite::Delete { id: "f9".into() });
+        sent.set(true);
+        Err(ApiError::NotFound)
+    });
+    assert_eq!((result.unwrap(), sent.get()), (Some(op), true));
 }
