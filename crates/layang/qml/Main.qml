@@ -4,6 +4,7 @@
 
 pragma ComponentBehavior: Bound
 import QtQuick
+import Layang
 import QtCore
 import QtQuick.Controls as QQC
 import QtQuick.Layouts
@@ -96,7 +97,7 @@ Kirigami.ApplicationWindow {
         scope = key
         folderId = label
         threads.reset(0, true)
-        mailbox.folder(label, scope)
+        Mailbox.folder(label, scope)
         threads.forceActiveFocus()
     }
     function searchFor(text) {
@@ -109,13 +110,13 @@ Kirigami.ApplicationWindow {
         deselect()
         query = text
         threads.reset(0, true)
-        mailbox.search(text)
+        Mailbox.search(text)
     }
     function filterSearch(accountKey) {
         const rows = (threads.pages[0] ?? []).filter(row => row.account === accountKey).slice(0, 3)
         dialogs.open("filter", {
             account: accountKey,
-            criteria: JSON.parse(gmailSettings.filter_criteria(query)),
+            criteria: JSON.parse(GmailSettings.filter_criteria(query)),
             searchQuery: query,
             searchRows: rows.map(row => ({from: row.participants, subject: row.subject, time: row.time}))
         })
@@ -130,7 +131,7 @@ Kirigami.ApplicationWindow {
     function change(action, data = {}) {
         if (!targets.length || changing) return
         changing = true
-        mailbox.change(JSON.stringify(Object.assign({action, threads: targets}, data)))
+        Mailbox.change(JSON.stringify(Object.assign({action, threads: targets}, data)))
     }
     function command(name, data = {}) {
         if (sidebar.modal) sidebar.close()
@@ -170,8 +171,8 @@ Kirigami.ApplicationWindow {
             authAccount = data.key ?? 0
             onboarding.open(name, {email: data.email, name: data.displayName})
             break
-        case "refresh": mailbox.refresh(); break
-        case "labels": case "move": mailbox.selection_labels(JSON.stringify(targets), name === "move"); break
+        case "refresh": Mailbox.refresh(); break
+        case "labels": case "move": Mailbox.selection_labels(JSON.stringify(targets), name === "move"); break
         case "snooze": dialogs.open(name, {threads: targets}); break
         case "unsubscribe": {
             const message = reader.latestMessage()
@@ -191,8 +192,8 @@ Kirigami.ApplicationWindow {
     }
     function undo() {
         if (undoId < 0) return
-        if (undoReply) mailbox.rsvp(undoReply.account, undoReply.id, "", undoId)
-        else mailbox.undo(undoId)
+        if (undoReply) Mailbox.rsvp(undoReply.account, undoReply.id, "", undoId)
+        else Mailbox.undo(undoId)
         undoId = -1
         undoTimer.stop()
     }
@@ -213,7 +214,7 @@ Kirigami.ApplicationWindow {
                 break
             }
             case "snooze": window.change(name, data); break
-            case "filter": mailbox.edit_setting(data.account, JSON.stringify(data)); break
+            case "filter": Mailbox.edit_setting(data.account, JSON.stringify(data)); break
             case "unsubscribe": window.showPassiveNotification(qsTr("One-click unsubscribe is not available yet. No request was sent.")); break
             default: window.showPassiveNotification(qsTr("This action is not available yet."))
             }
@@ -231,13 +232,13 @@ Kirigami.ApplicationWindow {
             offline: window.syncStatus === "offline"
             function write(snapshot, mode, when) {
                 if (mode === "save") ++saving
-                mailbox.compose(snapshot.from.account, localId, mode, when, JSON.stringify(snapshot))
+                Mailbox.compose(snapshot.from.account, localId, mode, when, JSON.stringify(snapshot))
             }
             onSaveDraft: snapshot => write(snapshot, "save", 0)
             onSubmit: (snapshot, mode, when) => write(snapshot, mode, when)
             onDiscard: snapshot => write(snapshot, "discard", 0)
             Connections {
-                target: mailbox
+                target: Mailbox
                 function onUpdate(json) {
                     const e = JSON.parse(json)
                     if (e.type === "compose" && e.key === composer.localId)
@@ -261,12 +262,12 @@ Kirigami.ApplicationWindow {
             defaultSender: window.defaultSender
             undoSendSeconds: preferences.undoSendSeconds
             onAction: (name, data) => {
-                if (name === "renameAccount") mailbox.rename_account(data.account, data.name)
+                if (name === "renameAccount") Mailbox.rename_account(data.account, data.name)
                 else if (name === "allowContacts") {
                     settingsPanel.hide()
                     window.requestActivate()
                     window.authAccount = data.key
-                    mailbox.signin(data.key, false)
+                    Mailbox.signin(data.key, false)
                 }
                 else if (name === "addAccount" || name === "removeAccount") {
                     settingsPanel.hide()
@@ -278,10 +279,10 @@ Kirigami.ApplicationWindow {
                 else if (name === "setSetting" && data.key === "syncSnoozesAndSettings" && data.value && window.accounts.length) {
                     window.driveAccounts = window.accounts.slice()
                     window.driveIndex = 0
-                    mailbox.signin(window.driveAccounts[0].key, true)
+                    Mailbox.signin(window.driveAccounts[0].key, true)
                 } else if (name === "cancelDriveSync") {
                     settings.item.driveRequest = null
-                    mailbox.cancel_auth()
+                    Mailbox.cancel_auth()
                 }
                 else showPassiveNotification(qsTr("This action is not available yet."))
             }
@@ -297,7 +298,7 @@ Kirigami.ApplicationWindow {
             appIconSource: Qt.resolvedUrl("Layang16.svg")
             aboutData: ({
                 copyrightStatement: "© 2026 Achmad Mahardi",
-                licenses: layangLicenses,
+                licenses: Shell.licenses,
                 donateUrl: "https://github.com/sponsors/maman"
             })
         }
@@ -310,15 +311,15 @@ Kirigami.ApplicationWindow {
         account: window.account
         onAction: (name, data) => {
             switch (name) {
-            case "continueInBrowser": case "signInAgain": case "retryAuth": mailbox.signin(window.authAccount, false); break
-            case "removeAccount": mailbox.remove_account(window.authAccount); break
-            case "cancelAuth": mailbox.cancel_auth(); break
+            case "continueInBrowser": case "signInAgain": case "retryAuth": Mailbox.signin(window.authAccount, false); break
+            case "removeAccount": Mailbox.remove_account(window.authAccount); break
+            case "cancelAuth": Mailbox.cancel_auth(); break
             case "menu": sidebar.openMenu(onboarding); break
             }
         }
     }
     Connections {
-        target: mailbox
+        target: Mailbox
         function onUpdate(json) {
             const e = JSON.parse(json)
             switch (e.type) {
@@ -330,7 +331,7 @@ Kirigami.ApplicationWindow {
                     const notices = {create: qsTr("Filter saved"), edit: qsTr("Filter saved"),
                         delete: qsTr("Filter deleted"), signature: qsTr("Signature saved")}
                     host.showPassiveNotification(notices[e.kind], 8000, qsTr("Undo"),
-                        () => mailbox.edit_setting(e.account, JSON.stringify({kind: "undo", op: e.op})))
+                        () => Mailbox.edit_setting(e.account, JSON.stringify({kind: "undo", op: e.op})))
                 }
                 break
             }
@@ -386,7 +387,7 @@ Kirigami.ApplicationWindow {
             case "body": case "bodyError": reader.showBody(e); break
             case "refreshInvitation":
                 if (reader.row?.account === e.account && reader.invitation)
-                    mailbox.rsvp(e.account, reader.messageId, "", 0)
+                    Mailbox.rsvp(e.account, reader.messageId, "", 0)
                 break
             case "invitation":
                 if (reader.row?.account === e.account && reader.messageId === e.id) reader.invitation = e.invitation
@@ -446,7 +447,7 @@ Kirigami.ApplicationWindow {
                 if (window.driveAccounts.length) {
                     settings.item.driveRequest = null
                     if (e.state === "ready" && ++window.driveIndex < window.driveAccounts.length) {
-                        mailbox.signin(window.driveAccounts[window.driveIndex].key, true)
+                        Mailbox.signin(window.driveAccounts[window.driveIndex].key, true)
                     } else {
                         window.driveAccounts = []
                         if (e.state !== "cancelled") settings.item.showPassiveNotification(e.state === "ready"
@@ -486,7 +487,7 @@ Kirigami.ApplicationWindow {
         onTriggered: window.command("compose")
     }
     Shortcut { sequence: "Ctrl+Q"; onActivated: Qt.quit() }
-    Shortcut { sequence: "F5"; onActivated: mailbox.refresh() }
+    Shortcut { sequence: "F5"; onActivated: Mailbox.refresh() }
     Shortcut { sequence: "J"; enabled: !search.activeFocus; onActivated: threads.moveBy(1) }
     Shortcut { sequence: "K"; enabled: !search.activeFocus; onActivated: threads.moveBy(-1) }
     Shortcut { sequence: "E"; enabled: !search.activeFocus && (threads.multi || !!reader.row?.inbox); onActivated: window.change("archive") }
@@ -545,7 +546,7 @@ Kirigami.ApplicationWindow {
                         checkState: allSelected ? Qt.Checked : Qt.PartiallyChecked
                         nextCheckState: () => checkState
                         Accessible.name: allSelected ? qsTr("Clear selection") : qsTr("Select all conversations")
-                        onClicked: allSelected ? window.deselect() : mailbox.select_all()
+                        onClicked: allSelected ? window.deselect() : Mailbox.select_all()
                         indicator: Rectangle {
                             anchors.centerIn: parent
                             implicitWidth: 16; implicitHeight: 16; radius: 3
@@ -656,7 +657,7 @@ Kirigami.ApplicationWindow {
                 delaySearch: true
                 onPrefixChanged: {
                     suggestions.close()
-                    if (prefix && activeFocus) mailbox.suggest(prefix, 0)
+                    if (prefix && activeFocus) Mailbox.suggest(prefix, 0)
                 }
                 onAccepted: window.searchFor(text.trim())
                 QQC.Popup {
@@ -684,7 +685,7 @@ Kirigami.ApplicationWindow {
                     anchors.verticalCenter: parent.verticalCenter
                     anchors.right: parent.right
                     anchors.rightMargin: 8
-                    text: findShortcut
+                    text: Shell.findShortcut
                     visible: !search.text
                     color: window.secondary
                     font.pixelSize: 12
@@ -708,7 +709,7 @@ Kirigami.ApplicationWindow {
                     Layout.fillWidth: true
                     account: modelData.displayName
                     problem: window.states[modelData.key] ?? ""
-                    onRetry: mailbox.refresh()
+                    onRetry: Mailbox.refresh()
                     onSignIn: window.command("reauth", modelData)
                 }
             }
@@ -740,7 +741,7 @@ Kirigami.ApplicationWindow {
                                 onActiveFocusChanged: if (activeFocus) threads.positionViewAtEnd()
                                 Keys.onReturnPressed: click()
                                 Keys.onEnterPressed: click()
-                                onClicked: mailbox.load_more()
+                                onClicked: Mailbox.load_more()
                             }
                         }
                     }
@@ -848,7 +849,7 @@ Kirigami.ApplicationWindow {
                 secondary: window.secondary
                 onAction: (name, data) => {
                     if (name === "findInAllMail") window.navigate("~all")
-                    else if (name === "rsvp") mailbox.rsvp(reader.row.account, reader.messageId, data.answer, 0)
+                    else if (name === "rsvp") Mailbox.rsvp(reader.row.account, reader.messageId, data.answer, 0)
                     else if (name === "star") window.command("messageStar", data)
                     else window.command(name, data)
                 }
@@ -877,7 +878,7 @@ Kirigami.ApplicationWindow {
         id: paletteDialog
         searchFieldPlaceholderText: qsTr("Search actions")
         model: [
-            { title: qsTr("Find"), key: findShortcut, command: "search" },
+            { title: qsTr("Find"), key: Shell.findShortcut, command: "search" },
             { title: qsTr("Compose"), key: "Ctrl+N", command: "compose" },
             { title: qsTr("Refresh"), key: "F5", command: "refresh" },
             { title: qsTr("Manage Accounts…"), key: "", command: "accounts" },

@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 Achmad Mahardi
+# SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+
+name: QML
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Qt, KDE and Rust
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends sudo curl ca-certificates
+          .agents/setup
+      - name: Generate Layang type information and lint every QML file
+        run: |
+          . "$HOME/.cargo/env"
+          cargo check --locked --bin layang
+          find crates -name '*.qml' -exec /usr/lib/qt6/bin/qmllint -W 0 -I target/cxxqt/qml_modules {} +

@@ -311,6 +311,7 @@ Kirigami.Dialog {
                             Layout.bottomMargin: 6
                             spacing: 0
                             QQC.ToolButton {
+                                id: previousMonth
                                 implicitWidth: 24
                                 implicitHeight: 24
                                 display: QQC.AbstractButton.IconOnly
@@ -327,7 +328,7 @@ Kirigami.Dialog {
                                 }
                                 background: Rectangle {
                                     radius: 4
-                                    color: parent.hovered || parent.pressed ? Qt.alpha(palette.highlight, 0.14) : "transparent"
+                                    color: previousMonth.hovered || previousMonth.pressed ? Qt.alpha(palette.highlight, 0.14) : "transparent"
                                 }
                                 onClicked: root.shiftMonth(-1)
                             }
@@ -342,6 +343,7 @@ Kirigami.Dialog {
                             }
                             Item { Layout.fillWidth: true }
                             QQC.ToolButton {
+                                id: nextMonth
                                 implicitWidth: 24
                                 implicitHeight: 24
                                 display: QQC.AbstractButton.IconOnly
@@ -358,7 +360,7 @@ Kirigami.Dialog {
                                 }
                                 background: Rectangle {
                                     radius: 4
-                                    color: parent.hovered || parent.pressed ? Qt.alpha(palette.highlight, 0.14) : "transparent"
+                                    color: nextMonth.hovered || nextMonth.pressed ? Qt.alpha(palette.highlight, 0.14) : "transparent"
                                 }
                                 onClicked: root.shiftMonth(1)
                             }

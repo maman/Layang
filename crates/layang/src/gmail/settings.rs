@@ -25,6 +25,8 @@ mod ffi {
     }
     extern "RustQt" {
         #[qobject]
+        #[qml_element]
+        #[qml_singleton]
         type GmailSettings = super::GmailSettingsRust;
         #[qinvokable]
         fn filters(self: &GmailSettings, account: i64) -> QString;

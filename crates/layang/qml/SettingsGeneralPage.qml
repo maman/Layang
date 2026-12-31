@@ -21,9 +21,8 @@ QQC2.ScrollView {
         clipboard.text = commandText
         clipboard.selectAll()
         clipboard.copy()
-        const hostWindow = page.QQC2.ApplicationWindow.window
-        if (hostWindow && hostWindow.showPassiveNotification)
-            hostWindow.showPassiveNotification(qsTr("Command copied to clipboard"), "short")
+        const hostWindow = page.QQC2.ApplicationWindow.window as Kirigami.ApplicationWindow
+        hostWindow?.showPassiveNotification(qsTr("Command copied to clipboard"), "short")
     }
 
     Layout.fillWidth: true

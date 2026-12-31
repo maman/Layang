@@ -29,7 +29,8 @@ Kirigami.GlobalDrawer {
         prefs.expanded = open.includes(group) ? open.filter(k => k !== group) : open.concat(group)
         // Rebuilding the rows replaces the focused delegate as well.
         list.forceLayout()
-        list.itemAtIndex(rows.findIndex(row => row.group === group))?.disclosure.forceActiveFocus(keyboard ? Qt.TabFocusReason : Qt.MouseFocusReason)
+        const item = list.itemAtIndex(rows.findIndex(row => row.group === group)) as SidebarRow
+        item?.disclosure.forceActiveFocus(keyboard ? Qt.TabFocusReason : Qt.MouseFocusReason)
     }
     readonly property var rows: {
         const result = []
@@ -131,7 +132,8 @@ Kirigami.GlobalDrawer {
             model: drawer.rows
             boundsBehavior: Flickable.StopAtBounds
             QQC.ScrollBar.vertical: QQC.ScrollBar {}
-            delegate: Column {
+            delegate: SidebarRow {}
+            component SidebarRow: Column {
                 id: item
                 required property var modelData
                 property alias disclosure: arrow
@@ -140,7 +142,7 @@ Kirigami.GlobalDrawer {
                     visible: !!item.modelData.heading
                     height: 32
                     width: parent.width
-                    Rectangle { Layout.leftMargin: 14; visible: !!item.modelData.tint; width: 3; height: 12; radius: 1.5; color: item.modelData.tint ?? "transparent" }
+                    Rectangle { Layout.leftMargin: 14; visible: !!item.modelData.tint; implicitWidth: 3; implicitHeight: 12; radius: 1.5; color: item.modelData.tint ?? "transparent" }
                     QQC.Label { Layout.leftMargin: item.modelData.tint ? 0 : 14; Layout.maximumWidth: 188; elide: Text.ElideMiddle; textFormat: Text.PlainText; text: item.modelData.heading ?? ""; font.bold: true; font.pixelSize: 13 }
                     Kirigami.Separator { Layout.fillWidth: true; Layout.rightMargin: 14 }
                 }

@@ -5,7 +5,8 @@
 fn main() {
     #[cfg(feature = "desktop")]
     {
-        let mut builder = cxx_qt_build::CxxQtBuilder::new()
+        let module = cxx_qt_build::QmlModule::new("Layang").depend("QtWebEngine");
+        let mut builder = cxx_qt_build::CxxQtBuilder::new_qml_module(module)
             .qt_module("Gui")
             .qt_module("Widgets")
             .qt_module("Qml")
@@ -32,6 +33,7 @@ fn main() {
             .file("src/gmail/settings.rs")
             .qrc("mail.qrc")
             .include_dir("src")
+            .cpp_file("src/shell.h")
             .cpp_file("src/shell.cpp")
             .build();
     }

@@ -106,11 +106,7 @@ Kirigami.SearchDialog {
     }
 
     function chooseCurrent() {
-        const item = root.currentItem
-        if (item && item["modelData"])
-            choose(item["modelData"])
-        else if (rows.length > 0)
-            choose(rows[0])
+        choose((root.currentItem as MoveRow)?.modelData ?? rows[0])
     }
 
     function desiredHeight() {
@@ -210,7 +206,8 @@ Kirigami.SearchDialog {
         maximumLineCount: 1
     }
 
-    delegate: QQC.AbstractButton {
+    delegate: MoveRow {}
+    component MoveRow: QQC.AbstractButton {
         id: row
         required property var modelData
         required property int index

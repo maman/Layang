@@ -2,7 +2,9 @@
 //
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
 
+pragma ComponentBehavior: Bound
 import QtQuick
+import Layang
 import QtQuick.Controls as QQC2
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
@@ -404,7 +406,7 @@ Kirigami.ApplicationWindow {
         id: filterEditor
         onAction: (name, data) => {
             if (name === "createFilter") {
-                mailbox.edit_setting(data.account, JSON.stringify(data))
+                Mailbox.edit_setting(data.account, JSON.stringify(data))
                 filterEditor.close()
             }
         }
@@ -422,7 +424,7 @@ Kirigami.ApplicationWindow {
                 signatureEditor.loadAlias(data.email)
                 signatureEditor.loadDraft()
             } else if (name === "saveSignature") {
-                mailbox.edit_setting(signatureEditor.account, JSON.stringify({kind: "signature", email: data.email, html: data.html}))
+                Mailbox.edit_setting(signatureEditor.account, JSON.stringify({kind: "signature", email: data.email, html: data.html}))
                 signatureEditor.close()
             }
         }

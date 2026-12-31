@@ -4,6 +4,7 @@
 
 pragma ComponentBehavior: Bound
 import QtQuick
+import Layang
 import QtQuick.Controls as QQC
 import QtQuick.Dialogs
 import QtQuick.Layouts
@@ -513,7 +514,7 @@ Item {
         contacts.close()
         contacts.field = field
         contacts.kind = kind
-        if (field.text.trim() && fromChoice?.account) mailbox.suggest(field.text.trim(), fromChoice.account)
+        if (field.text.trim() && fromChoice?.account) Mailbox.suggest(field.text.trim(), fromChoice.account)
     }
 
     function showSuggestions(event) {

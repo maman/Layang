@@ -77,7 +77,8 @@ Kirigami.ApplicationWindow {
         undoWindow.interval = Math.max(1, Number(snapshot.undoSendSeconds) || 5) * 1000
         undoWindow.restart()
         hide()
-        transientParent?.showPassiveNotification(qsTr("Sending…"), undoWindow.interval, qsTr("Undo"), () => {
+        const host = transientParent as Kirigami.ApplicationWindow
+        host?.showPassiveNotification(qsTr("Sending…"), undoWindow.interval, qsTr("Undo"), () => {
             if (!undoWindow.running)
                 return
             undoWindow.stop()

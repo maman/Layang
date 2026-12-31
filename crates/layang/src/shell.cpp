@@ -2,10 +2,9 @@
 //
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
 
-#include "shell.h"
+#include "layang/shell.h"
 #include "contactphotos.h"
 #include "layang/src/gmail/desktop.cxxqt.h"
-#include "layang/src/gmail/settings.cxxqt.h"
 
 #include <kaboutdata.h>
 #include <kstandardshortcut.h>
@@ -15,8 +14,6 @@
 #include <QKeyEvent>
 #include <QTimeZone>
 #include <QQmlApplicationEngine>
-#include <QQmlContext>
-#include <QQuickWebEngineProfile>
 #include <QRegularExpression>
 #include <QUrlQuery>
 #include <QWebEngineUrlRequestInterceptor>
@@ -166,6 +163,26 @@ private:
 };
 }
 
+Shell *Shell::create(QQmlEngine *engine, QJSEngine *) {
+    return new Shell(engine);
+}
+
+Shell::Shell(QQmlEngine *engine)
+    : findShortcut(KStandardShortcut::find().value(0).toString(QKeySequence::NativeText)) {
+    for (const auto &license : KAboutData::applicationData().licenses())
+        licenses.append(license.name(KAboutLicense::FullName));
+
+    auto *mailbox = engine->singletonInstance<Mailbox *>("Layang", "Mailbox");
+    auto *filter = new MailOnly;
+    filter->setParent(this);
+    auto *handler = new BodyHandler(*mailbox);
+    handler->setParent(this);
+    profile.setOffTheRecord(true);
+    profile.setHttpCacheType(QQuickWebEngineProfile::NoCache);
+    profile.setUrlRequestInterceptor(filter);
+    profile.installUrlSchemeHandler("mail", handler);
+}
+
 int runLayang() {
     QWebEngineUrlScheme scheme("mail");
     scheme.setSyntax(QWebEngineUrlScheme::Syntax::Host);
@@ -180,30 +197,13 @@ int runLayang() {
     about.setLicense(KAboutLicense::GPL_V2, KAboutLicense::OnlyThisVersion);
     about.addLicense(KAboutLicense::GPL_V3, KAboutLicense::OnlyThisVersion);
     KAboutData::setApplicationData(about);
-    QStringList licenses;
-    for (const auto &license : about.licenses())
-        licenses.append(license.name(KAboutLicense::FullName));
     app.setDesktopFileName("io.github.maman.Layang");
     app.setApplicationDisplayName("Layang");
     if (!QIcon::hasThemeIcon("mail-folder-inbox")) QIcon::setThemeName("breeze");
     app.setWindowIcon(QIcon::fromTheme("io.github.maman.Layang", QIcon(":/qml/Layang16.svg")));
 
-    Mailbox mailbox;
-    GmailSettings gmailSettings;
-    MailOnly filter;
-    BodyHandler handler(mailbox);
-    QQuickWebEngineProfile profile;
-    profile.setOffTheRecord(true);
-    profile.setHttpCacheType(QQuickWebEngineProfile::NoCache);
-    profile.setUrlRequestInterceptor(&filter);
-    profile.installUrlSchemeHandler("mail", &handler);
     QQmlApplicationEngine engine;
     engine.addImageProvider("people", new ContactPhotos::Provider);
-    engine.rootContext()->setContextProperty("findShortcut", KStandardShortcut::find().value(0).toString(QKeySequence::NativeText));
-    engine.rootContext()->setContextProperty("layangLicenses", licenses);
-    engine.rootContext()->setContextProperty("mailbox", &mailbox);
-    engine.rootContext()->setContextProperty("gmailSettings", &gmailSettings);
-    engine.rootContext()->setContextProperty("mailProfile", &profile);
     engine.load(QUrl("qrc:/qml/Main.qml"));
     if (engine.rootObjects().isEmpty()) return 1;
     MailFind find;

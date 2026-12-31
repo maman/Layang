@@ -4,6 +4,7 @@
 
 pragma ComponentBehavior: Bound
 import QtQuick
+import Layang
 
 // Mail action dialogs. `folders` is the sidebar list; entries with an empty
 // `icon` are user labels {id, name, tint, icon}.
@@ -91,7 +92,7 @@ Item {
         const sender = String(data.sender || data.from || "")
         const email = String(data.email || data.accountEmail || "")
         const count = data.count !== undefined ? Number(data.count)
-            : data.address ? gmailSettings.inbox_threads_from(data.account || 1, data.address, data.thread || 0) : 0
+            : data.address ? GmailSettings.inbox_threads_from(data.account || 1, data.address, data.thread || 0) : 0
         const senderText = sender.length > 0 ? sender : qsTr("this sender")
         const emailText = email.length > 0 ? email : qsTr("your address")
         let archiveText = ""

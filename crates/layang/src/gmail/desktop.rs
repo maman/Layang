@@ -34,6 +34,8 @@ mod ffi {
     }
     extern "RustQt" {
         #[qobject]
+        #[qml_element]
+        #[qml_singleton]
         type Mailbox = super::MailboxRust;
         #[qsignal]
         fn update(self: Pin<&mut Mailbox>, json: &QString);

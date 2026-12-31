@@ -4,6 +4,7 @@
 
 pragma ComponentBehavior: Bound
 import QtQuick
+import Layang
 import QtQuick.Controls as QQC2
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
@@ -24,12 +25,12 @@ QQC2.ScrollView {
     function reload() {
         const next = {}
         for (const account of accounts)
-            next[account.key] = JSON.parse(gmailSettings.filters(account.key))
+            next[account.key] = JSON.parse(GmailSettings.filters(account.key))
         filters = next
     }
 
     function remove(owner, filter) {
-        mailbox.edit_setting(owner.key, JSON.stringify({kind: "delete", id: filter.id}))
+        Mailbox.edit_setting(owner.key, JSON.stringify({kind: "delete", id: filter.id}))
     }
 
     function matchText(c) {

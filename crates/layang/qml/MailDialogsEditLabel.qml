@@ -135,7 +135,7 @@ FormCard.FormCardDialog {
     }
 
     title: ""
-    parent: typeof applicationWindow === "function" ? applicationWindow().overlay : undefined
+    parent: QQC.Overlay.overlay
     implicitWidth: Math.min(540, (parent ? parent.width : 540) - 24)
     width: implicitWidth
     margins: 12

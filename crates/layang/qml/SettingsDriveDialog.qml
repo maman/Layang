@@ -178,8 +178,6 @@ Kirigami.Dialog {
             TextEdit {
                 id: clipboard
                 visible: false
-                width: 0
-                height: 0
             }
         }
     }

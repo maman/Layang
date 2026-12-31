@@ -4,6 +4,7 @@
 
 pragma ComponentBehavior: Bound
 import QtQuick
+import Layang
 import QtQuick.Controls as QQC
 import QtQuick.Layouts
 import QtWebEngine
@@ -219,7 +220,7 @@ Item {
         senderDomain = messages.find(m => m.id === id)?.failedSenderDomain ?? ""
         failedSenderChecks = !!senderDomain
         if (id)
-            mailbox.read(id)
+            Mailbox.read(id)
     }
 
     function select(item) {
@@ -235,7 +236,7 @@ Item {
         mailingList = false
         detailsExpanded = false
         if (row)
-            mailbox.open(thread)
+            Mailbox.open(thread)
     }
 
     function showThread(event) {
@@ -1035,7 +1036,7 @@ Item {
             WebEngineView {
                 id: browser
                 z: 1
-                profile: mailProfile
+                profile: Shell.mailProfile
                 backgroundColor: "transparent"
                 settings.javascriptEnabled: false
                 settings.javascriptCanOpenWindows: false

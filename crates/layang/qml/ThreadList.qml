@@ -4,6 +4,7 @@
 
 pragma ComponentBehavior: Bound
 import QtQuick
+import Layang
 import QtQuick.Controls as QQC
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
@@ -56,7 +57,7 @@ ListView {
         for (let offset = start; offset < end; offset += 64) {
             if (pages[offset] === undefined) {
                 pages[offset] = null
-                mailbox.page(offset)
+                Mailbox.page(offset)
             }
         }
     }

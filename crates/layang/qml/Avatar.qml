@@ -25,7 +25,7 @@ Rectangle {
         anchors.centerIn: parent
         visible: photo.status !== Image.Ready
         textFormat: Text.PlainText
-        text: (avatar.words[0].charAt(0) + (avatar.words.length > 1 ? avatar.words[avatar.words.length - 1].charAt(0) : "")).toUpperCase()
+        text: String(avatar.words[0].charAt(0) + (avatar.words.length > 1 ? avatar.words[avatar.words.length - 1].charAt(0) : "")).toUpperCase()
         color: "white"
         font.bold: true
         font.pixelSize: Math.round(avatar.size * 0.38)

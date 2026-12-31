@@ -4,6 +4,7 @@
 
 pragma ComponentBehavior: Bound
 import QtQuick
+import Layang
 import QtQuick.Controls as QQC2
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
@@ -77,7 +78,7 @@ Kirigami.Dialog {
     function openFor(owner, data) {
         labels = owner ? owner.labels.filter(f => !f.icon && !f.category).map(f => ({id: f.id, name: f.name})) : []
         accountEmail = owner ? owner.email : ""
-        forwardAddresses = owner ? JSON.parse(gmailSettings.forwarding(owner.key)) : []
+        forwardAddresses = owner ? JSON.parse(GmailSettings.forwarding(owner.key)) : []
         openWith(Object.assign({}, data, {account: owner ? owner.key : ""}))
     }
 
@@ -220,7 +221,7 @@ Kirigami.Dialog {
     }
 
     function clearPreview() {
-        if (previewId) mailbox.cancel_preview(previewId)
+        if (previewId) Mailbox.cancel_preview(previewId)
         previewId = 0
         previewState = ""
         previewCount = -1
@@ -263,7 +264,7 @@ Kirigami.Dialog {
         }
         loadFields()
         if (original.searchQuery)
-            previewId = mailbox.preview(Number(account), original.searchQuery)
+            previewId = Mailbox.preview(Number(account), original.searchQuery)
         else
             previewTimer.restart()
     }
@@ -675,12 +676,12 @@ Kirigami.Dialog {
         interval: 250
         onTriggered: {
             if (root.opened && root.hasCriteria)
-                root.previewId = mailbox.preview(Number(root.account), root.gmailQuery())
+                root.previewId = Mailbox.preview(Number(root.account), root.gmailQuery())
         }
     }
 
     Connections {
-        target: mailbox
+        target: Mailbox
         function onPreview_ready(id, json) {
             if (id !== root.previewId) return
             const result = JSON.parse(json)
